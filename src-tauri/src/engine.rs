@@ -11,7 +11,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,9 +20,9 @@ use base64::Engine as _;
 use librqbit::api::TorrentIdOrHash;
 use librqbit::limits::LimitsConfig;
 use librqbit::{
-    torrent_from_bytes, AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, DhtSessionConfig,
-    ListenerOptions, Magnet, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
-    TorrentStats, TorrentStatsState, ValidatedTorrentMetaV1Info,
+    torrent_from_bytes, AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, ConnectionOptions,
+    DhtSessionConfig, ListenerOptions, Magnet, ManagedTorrent, Session, SessionOptions,
+    SessionPersistenceConfig, TorrentStats, TorrentStatsState, ValidatedTorrentMetaV1Info,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, OnceCell, RwLock};
@@ -35,12 +35,12 @@ use crate::models::{
 use crate::scrape::SwarmCounts;
 use crate::sparse;
 
-/// How many buckets the coarse piece map reported to the UI has.
+/// Number of cells in the compact piece map sent to the UI.
 ///
-/// librqbit does not expose the real piece bitfield, and a torrent can have tens of
-/// thousands of pieces; the UI only ever draws a small matrix, so MakeMake sends a fixed
-/// number of buckets derived from verified bytes. Rendering one DOM node per piece is what
-/// made the details drawer freeze on large torrents.
+/// The selected torrent's exact piece bitfield is read from the engine and downsampled into
+/// this fixed number of cells; rows without an exact map fall back to a byte-progress estimate.
+/// Keeping the wire/UI shape fixed avoids serializing tens of thousands of pieces and creating
+/// one DOM node per piece, which used to freeze the details drawer on large torrents.
 const COARSE_BUCKETS: usize = 64;
 
 /// File (inside the app config dir) storing UI settings + per-torrent bookkeeping.
@@ -65,6 +65,13 @@ const CRASH_MARKER_NAME: &str = "session-active.marker";
 /// How many unrelated entries are reported for an existing payload folder before the walk
 /// gives up (a folder with millions of entries must not stall the add dialog).
 const FOREIGN_ENTRY_LIMIT: usize = 1000;
+
+/// Largest `.torrent` metadata payload accepted from the UI or a magnet handshake.
+///
+/// Real metadata is usually a few KiB to a few MiB (piece hashes + file list). This cap is
+/// far above any legitimate torrent, while keeping a hostile payload from turning into a
+/// multi-gigabyte allocation in the IPC bridge or a huge echo back to the webview.
+const MAX_TORRENT_BYTES: usize = 32 * 1024 * 1024;
 
 /// How long a start/pause/purge may take before the UI is told it did not finish.
 ///
@@ -114,6 +121,21 @@ struct TorrentExtras {
     /// Used to re-arm it on the next launch.
     #[serde(default)]
     resume_on_start: bool,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    sequential: bool,
+    /// User-added tracker URLs on top of the metadata's announce list.
+    #[serde(default)]
+    custom_trackers: Vec<String>,
+    #[serde(default)]
+    download_limit: u64,
+    #[serde(default)]
+    upload_limit: u64,
+    #[serde(default)]
+    seed_limit_reached: bool,
 }
 
 impl Default for TorrentExtras {
@@ -129,6 +151,13 @@ impl Default for TorrentExtras {
             trackers: Vec::new(),
             last_backup_at: 0,
             resume_on_start: false,
+            category: String::new(),
+            tags: Vec::new(),
+            sequential: false,
+            custom_trackers: Vec::new(),
+            download_limit: 0,
+            upload_limit: 0,
+            seed_limit_reached: false,
         }
     }
 }
@@ -217,7 +246,21 @@ struct PendingAdd {
     attempts: u32,
     /// Set while a resolver task owns this entry, so parallel polls cannot spawn duplicates.
     resolving: bool,
+    /// Shared with the resolver task: the user removed this magnet while metadata was still
+    /// resolving. `PENDING_ACTIVE` = still wanted, the other two values record whether the
+    /// payload should be purged if resolution raced past the cancel and added a handle.
+    cancel: Arc<AtomicU8>,
+    category: String,
+    tags: Vec<String>,
+    sequential: bool,
+    download_limit: u64,
+    upload_limit: u64,
 }
+
+/// Cancellation states for [`PendingAdd::cancel`].
+const PENDING_ACTIVE: u8 = 0;
+const PENDING_CANCELLED_KEEP_FILES: u8 = 1;
+const PENDING_CANCELLED_PURGE_FILES: u8 = 2;
 
 /// On-disk shape of a queued magnet (see [`PersistedState`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,6 +273,16 @@ struct PendingRecord {
     only_files: Option<Vec<usize>>,
     #[serde(default)]
     created_at: i64,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    sequential: bool,
+    #[serde(default)]
+    download_limit: u64,
+    #[serde(default)]
+    upload_limit: u64,
 }
 
 impl PendingAdd {
@@ -310,6 +363,15 @@ impl PendingAdd {
                 _ => None,
             },
             swarm_refreshing: false,
+            category: self.category.clone(),
+            tags: self.tags.clone(),
+            sequential: self.sequential,
+            queue_deferred: false,
+            ratio: 0.0,
+            seed_time_seconds: 0,
+            seed_limit_reached: false,
+            download_limit: self.download_limit,
+            upload_limit: self.upload_limit,
         }
     }
 }
@@ -317,33 +379,90 @@ impl PendingAdd {
 /// Read the announce URLs out of the torrent metadata that librqbit resolved.
 /// Returns `true` when the cached list changed (so the state file gets rewritten).
 fn fill_trackers(handle: &Arc<ManagedTorrent>, extras: &mut TorrentExtras) -> bool {
-    if !extras.trackers.is_empty() {
-        return false;
+    let mut urls = extras.trackers.clone();
+    let mut changed = false;
+    for tracker in extras.custom_trackers.clone() {
+        let tracker = tracker.trim().to_string();
+        if !tracker.is_empty() && !urls.iter().any(|existing| existing == &tracker) {
+            urls.push(tracker);
+            changed = true;
+        }
     }
 
-    let trackers = handle
-        .with_metadata(|metadata| {
-            let parsed = torrent_from_bytes(metadata.torrent_bytes.as_ref()).ok()?;
-            let mut urls: Vec<String> = Vec::new();
-            for announce in parsed.iter_announce() {
-                let url = announce.to_string();
-                let url = url.trim();
-                if !url.is_empty() && !urls.iter().any(|existing| existing == url) {
-                    urls.push(url.to_string());
+    if extras.trackers.is_empty() {
+        let trackers = handle
+            .with_metadata(|metadata| {
+                let parsed = torrent_from_bytes(metadata.torrent_bytes.as_ref()).ok()?;
+                let mut found: Vec<String> = Vec::new();
+                for announce in parsed.iter_announce() {
+                    let url = announce.to_string();
+                    let url = url.trim();
+                    if !url.is_empty() && !found.iter().any(|existing| existing == url) {
+                        found.push(url.to_string());
+                    }
                 }
+                Some(found)
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        for tracker in trackers {
+            if !urls.iter().any(|existing| existing == &tracker) {
+                urls.push(tracker);
+                changed = true;
             }
-            Some(urls)
-        })
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+        }
+    }
 
-    if trackers.is_empty() {
+    if urls.is_empty() || (!changed && urls == extras.trackers) {
         return false;
     }
 
-    extras.trackers = trackers;
+    extras.trackers = urls;
     true
+}
+
+/// Merge the bookkeeping a poll produced into the live entry for that torrent.
+///
+/// `before` is the snapshot the poll started from and `polled` is what it ended with; only
+/// fields that actually changed in the poll are copied onto `current`. Everything else on
+/// `current` (priority, manual backups, resume intent set by a click, …) is left untouched,
+/// so a command that ran while the poll was awaiting can no longer be overwritten.
+fn apply_poll_delta(current: &mut TorrentExtras, before: &TorrentExtras, polled: &TorrentExtras) {
+    if current.completed_at.is_none()
+        && polled.completed_at.is_some()
+        && polled.completed_at != before.completed_at
+    {
+        current.completed_at = polled.completed_at;
+    }
+
+    if polled.last_backup_at != before.last_backup_at
+        && polled.last_backup_at >= current.last_backup_at
+    {
+        current.backed_up = polled.backed_up;
+        current.backup_path = polled.backup_path.clone();
+        current.last_backup_at = polled.last_backup_at;
+    }
+
+    if polled.moved_to_completed && !before.moved_to_completed {
+        current.moved_to_completed = true;
+        if polled.backup_path != before.backup_path {
+            current.backup_path = polled.backup_path.clone();
+        }
+    }
+
+    if current.trackers.is_empty() && !polled.trackers.is_empty() {
+        current.trackers = polled.trackers.clone();
+    }
+
+    // The poll may park a finished swarm when "seed after complete" is off; that is a real
+    // pause and must be reflected in the durable resume intent.
+    if before.resume_on_start && !polled.resume_on_start {
+        current.resume_on_start = false;
+    }
+    if !before.seed_limit_reached && polled.seed_limit_reached {
+        current.seed_limit_reached = true;
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -397,6 +516,20 @@ pub struct TorrentEngine {
     progress_watch: Arc<Mutex<HashMap<String, ProgressWatch>>>,
     /// Payload wipes in flight (and their reports, until [`PURGE_REPORT_TTL`] expires).
     purging: Arc<Mutex<HashMap<String, PurgeJob>>>,
+    /// Torrents parked by the priority scheduler (never by the user); resumed automatically
+    /// once higher-priority downloads stop downloading.
+    priority_deferred: Arc<Mutex<HashSet<String>>>,
+    /// Torrents the user explicitly started/resumed; the scheduler leaves them running until
+    /// the next explicit priority change.
+    priority_bypass: Arc<Mutex<HashSet<String>>>,
+    /// Serialises the scheduler pass with the commands that edit the two sets above.
+    priority_schedule: Arc<Mutex<()>>,
+    /// Torrents parked by the max-concurrent-downloads queue (auto-resume when a slot frees).
+    queue_deferred: Arc<Mutex<HashSet<String>>>,
+    /// Cancellation flags for sequential prefetch tasks.
+    sequential_tasks: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    /// Loopback port of the on-demand HTTP range streaming bridge (bound lazily).
+    stream_port: Arc<Mutex<Option<u16>>>,
     /// Last sampled filesystem numbers for the download volume (see [`DiskSample`]).
     disk: Arc<Mutex<DiskSample>>,
     /// `session-active.marker`: present for the whole life of a run, removed only after a
@@ -566,6 +699,12 @@ impl TorrentEngine {
                     files: Vec::new(),
                     attempts: 0,
                     resolving: false,
+                    cancel: Arc::new(AtomicU8::new(PENDING_ACTIVE)),
+                    category: record.category.clone(),
+                    tags: record.tags.clone(),
+                    sequential: record.sequential,
+                    download_limit: record.download_limit,
+                    upload_limit: record.upload_limit,
                 };
                 (info_hash.clone(), entry)
             })
@@ -587,6 +726,12 @@ impl TorrentEngine {
             swarm: Arc::new(Mutex::new(HashMap::new())),
             progress_watch: Arc::new(Mutex::new(HashMap::new())),
             purging: Arc::new(Mutex::new(HashMap::new())),
+            priority_deferred: Arc::new(Mutex::new(HashSet::new())),
+            priority_bypass: Arc::new(Mutex::new(HashSet::new())),
+            priority_schedule: Arc::new(Mutex::new(())),
+            queue_deferred: Arc::new(Mutex::new(HashSet::new())),
+            sequential_tasks: Arc::new(Mutex::new(HashMap::new())),
+            stream_port: Arc::new(Mutex::new(None)),
             disk: Arc::new(Mutex::new(DiskSample::default())),
             crash_marker: Arc::new(crash_marker),
             crashed_last_run,
@@ -665,8 +810,30 @@ impl TorrentEngine {
                     precreate_restored_payloads(&restore_dir);
                 }));
 
+                let proxy_url = settings.proxy_url.trim().to_string();
+                let dht_enabled = settings.dht_enabled;
+                let trackers_enabled = settings.trackers_enabled;
+                let peer_limit = if settings.peer_limit > 0 {
+                    Some(settings.peer_limit as usize)
+                } else {
+                    None
+                };
                 let build_opts = |port: u16| SessionOptions {
-                    dht: Some(DhtSessionConfig::default()),
+                    dht: if dht_enabled {
+                        Some(DhtSessionConfig::default())
+                    } else {
+                        None
+                    },
+                    disable_trackers: !trackers_enabled,
+                    connect: if proxy_url.is_empty() {
+                        None
+                    } else {
+                        Some(ConnectionOptions {
+                            proxy_url: Some(proxy_url.clone()),
+                            ..Default::default()
+                        })
+                    },
+                    peer_limit,
                     fastresume: true,
                     // librqbit allows 3 torrents to hash-check at the same time by default.
                     // With a queue of large torrents that means the fourth one sits in
@@ -908,6 +1075,11 @@ impl TorrentEngine {
                         output_dir: entry.output_dir.to_string_lossy().to_string(),
                         only_files: entry.only_files.clone(),
                         created_at: entry.created_at,
+                        category: entry.category.clone(),
+                        tags: entry.tags.clone(),
+                        sequential: entry.sequential,
+                        download_limit: entry.download_limit,
+                        upload_limit: entry.upload_limit,
                     },
                 )
             })
@@ -1039,17 +1211,25 @@ impl TorrentEngine {
 
     async fn collect_items(&self, selected: Option<&str>) -> Result<Vec<TorrentItem>, String> {
         let session = self.session().await?;
+        // Apply download priority and the concurrency queue before snapshotting so the list
+        // reflects the scheduler.
+        self.reconcile_priorities(&session).await;
+        self.reconcile_queue(&session).await;
+        self.sync_sequential_tasks(&session).await;
         let api = Api::new(session.clone(), None);
         let handles = Self::handles(&session);
         let settings = self.settings.read().await.clone();
+        let deferred = self.priority_deferred.lock().await.clone();
+        let queue_deferred = self.queue_deferred.lock().await.clone();
 
         let mut items = Vec::with_capacity(handles.len());
         let mut state_changed = false;
-        // Snapshot the bookkeeping once instead of taking/releasing the same mutex several
-        // times per torrent on every UI tick.
-        let mut extras_map = self.extras.lock().await.clone();
-        let mut meta_map = self.meta_cache.lock().await.clone();
-        let mut watch_map = self.progress_watch.lock().await.clone();
+        // Read-only snapshots for this poll. Poll results are merged back per torrent and per
+        // field below — replacing the whole maps would wipe any command that ran while this
+        // poll was awaiting (priority change, manual backup, file selection, new add, delete).
+        let extras_map = self.extras.lock().await.clone();
+        let meta_map = self.meta_cache.lock().await.clone();
+        let watch_map = self.progress_watch.lock().await.clone();
 
         for handle in handles {
             let info_hash = handle.info_hash().as_string();
@@ -1058,7 +1238,8 @@ impl TorrentEngine {
 
             let existing = extras_map.get(&info_hash).cloned();
             let is_new = existing.is_none();
-            let mut extras = existing.unwrap_or_default();
+            let had_watch = watch_map.contains_key(&info_hash);
+            let mut extras = existing.clone().unwrap_or_default();
 
             // Only one poll owns a swarm at a time: the UI asks for the torrent list and
             // the system stats in parallel, and both walk this loop.
@@ -1185,15 +1366,56 @@ impl TorrentEngine {
                 }
             }
 
+            // Global seed ratio / seed time limits. They only act on a finished, live swarm
+            // and park it durably so the launch re-arm never starts it again.
+            if owns_vault
+                && stats.finished
+                && !extras.seed_limit_reached
+                && matches!(stats.state, TorrentStatsState::Live)
+            {
+                let seed_bytes = build_downloaded_bytes(&stats);
+                let ratio = if seed_bytes > 0 {
+                    stats.uploaded_bytes as f64 / seed_bytes as f64
+                } else {
+                    0.0
+                };
+                let ratio_hit =
+                    settings.seed_ratio_limit > 0.0 && ratio >= settings.seed_ratio_limit as f64;
+                let time_hit = settings.seed_time_limit_minutes > 0
+                    && extras
+                        .completed_at
+                        .map(|at| (now - at) / 60_000 >= settings.seed_time_limit_minutes as i64)
+                        .unwrap_or(false);
+                if ratio_hit || time_hit {
+                    let paused = tokio::time::timeout(CONTROL_TIMEOUT, session.pause(&handle))
+                        .await
+                        .map(|result| result.is_ok())
+                        .unwrap_or(false);
+                    if paused {
+                        extras.seed_limit_reached = true;
+                        extras.resume_on_start = false;
+                        state_changed = true;
+                        stats = handle.stats();
+                        log::info!(
+                            "paused seeding for {info_hash}: {}",
+                            if ratio_hit {
+                                "ratio limit reached"
+                            } else {
+                                "seed time limit reached"
+                            }
+                        );
+                    }
+                }
+            }
+
             // Metadata never changes for an info hash, so it is snapshotted exactly once
             // (for magnets: as soon as the swarm delivers it).
-            let meta = match meta_map.get(&info_hash) {
-                Some(cached) => Some(cached.clone()),
-                None => CachedMeta::from_handle(&handle).map(|cached| {
-                    let cached = Arc::new(cached);
-                    meta_map.insert(info_hash.clone(), cached.clone());
-                    cached
-                }),
+            let (meta, fresh_meta) = match meta_map.get(&info_hash) {
+                Some(cached) => (Some(cached.clone()), None),
+                None => match CachedMeta::from_handle(&handle).map(Arc::new) {
+                    Some(cached) => (Some(cached.clone()), Some(cached)),
+                    None => (None, None),
+                },
             };
 
             // Keep the seed/leech numbers fresh. The scrape itself is fire-and-forget
@@ -1238,7 +1460,6 @@ impl TorrentEngine {
             } else {
                 0
             };
-            watch_map.insert(info_hash.clone(), watch);
 
             let mut item = build_item(
                 &handle,
@@ -1249,6 +1470,16 @@ impl TorrentEngine {
                 stalled_seconds,
                 selected == Some(info_hash.as_str()),
             );
+            // A priority-parked row must not claim "Paused by you": explain why it is parked
+            // and that it will resume on its own.
+            if deferred.contains(&info_hash) && item.status == "Paused" {
+                item.status_detail = "Deferred by priority — resumes automatically when higher-priority downloads finish".to_string();
+            }
+            if queue_deferred.contains(&info_hash) && item.status == "Paused" {
+                item.queue_deferred = true;
+                item.status_detail =
+                    "Queued — waiting for a download slot (max concurrent downloads)".to_string();
+            }
             // Only the selected torrent gets the exact bitfield; copying haves for the full
             // queue on every poll would undo the lightweight snapshot. Other rows keep the
             // compact byte-progress estimate and label it as such.
@@ -1267,13 +1498,39 @@ impl TorrentEngine {
             }
             items.push(item);
 
-            extras_map.insert(info_hash, extras);
+            // Merge this torrent's result into the shared maps without clobbering concurrent
+            // command updates. A handle that disappeared while the poll was running (deleted
+            // or purged) is not resurrected.
+            let still_managed = Self::find_handle(&session, &info_hash).is_some();
+            {
+                let mut live = self.extras.lock().await;
+                if let Some(current) = live.get_mut(&info_hash) {
+                    let before = existing.clone().unwrap_or_default();
+                    apply_poll_delta(current, &before, &extras);
+                } else if is_new && still_managed {
+                    live.insert(info_hash.clone(), extras);
+                    state_changed = true;
+                }
+            }
+            if let Some(fresh) = fresh_meta {
+                if still_managed {
+                    let mut live = self.meta_cache.lock().await;
+                    live.entry(info_hash.clone()).or_insert(fresh);
+                }
+            }
+            {
+                let mut live = self.progress_watch.lock().await;
+                if live.contains_key(&info_hash) {
+                    // Poll-owned state; a newer poll of the same handle writes the same shape.
+                    live.insert(info_hash.clone(), watch);
+                } else if !had_watch && still_managed {
+                    // Brand-new torrent: start its watchdog. If it had a guard before and the
+                    // entry was removed meanwhile (recheck/delete), leave it removed.
+                    live.insert(info_hash.clone(), watch);
+                }
+            }
             state_changed |= is_new;
         }
-
-        *self.extras.lock().await = extras_map;
-        *self.meta_cache.lock().await = meta_map;
-        *self.progress_watch.lock().await = watch_map;
 
         if state_changed {
             self.persist_state().await;
@@ -1351,6 +1608,7 @@ impl TorrentEngine {
                     stats.total_active_peers += live.snapshot.peer_stats.live;
                 }
                 stats.total_downloaded_all_time += torrent.progress_bytes;
+                stats.total_uploaded_all_time += torrent.uploaded_bytes;
                 if torrent.finished {
                     stats.completed_torrents += 1;
                     if is_running(&torrent) {
@@ -1374,6 +1632,11 @@ impl TorrentEngine {
                 .unwrap_or(0);
         }
 
+        stats.global_ratio = if stats.total_downloaded_all_time > 0 {
+            (stats.total_uploaded_all_time as f64 / stats.total_downloaded_all_time as f64) as f32
+        } else {
+            0.0
+        };
         // Queued magnets belong to the queue even though librqbit does not know them yet.
         stats.total_torrents += self.pending.lock().await.len();
 
@@ -1387,6 +1650,57 @@ impl TorrentEngine {
     async fn download_dir(&self) -> PathBuf {
         let settings = self.settings.read().await;
         resolve_download_dir(&settings, None).unwrap_or_else(|_| self.state_dir.to_path_buf())
+    }
+
+    /// Whether `candidate` points at (or inside) a folder the UI may ask the OS to open.
+    ///
+    /// The renderer is trusted UI code, but an injected script must not be able to launch an
+    /// arbitrary executable through `open_path`/`reveal_path`/`open_folder`. Only managed
+    /// torrent folders, queued-magnet destinations, and the configured download/completed/
+    /// backup roots qualify.
+    pub async fn is_managed_path(&self, candidate: &str) -> bool {
+        if candidate.trim().is_empty() || candidate.contains('\0') {
+            return false;
+        }
+        let path = Path::new(candidate);
+        if !path.is_absolute() {
+            return false;
+        }
+
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(session) = self.session.get() {
+            roots.extend(
+                Self::handles(session)
+                    .into_iter()
+                    .map(|handle| handle.output_folder().to_path_buf()),
+            );
+        }
+        {
+            let pending = self.pending.lock().await;
+            for entry in pending.values() {
+                let name = if entry.name.trim().is_empty() {
+                    format!("Magnet {}", short_hash(&entry.info_hash))
+                } else {
+                    entry.name.clone()
+                };
+                roots.push(entry.output_dir.join(sanitize_file_name(&name)));
+            }
+        }
+        let settings = self.settings.read().await.clone();
+        for root in [
+            settings.default_download_dir,
+            settings.completed_torrent_dir,
+            settings.backup_dir,
+        ] {
+            let root = root.trim();
+            if !root.is_empty() {
+                roots.push(PathBuf::from(root));
+            }
+        }
+
+        roots
+            .iter()
+            .any(|root| path_within_managed_root(root, path))
     }
 
     /// Forget the cached filesystem numbers (the download folder moved to another volume).
@@ -1490,6 +1804,7 @@ impl TorrentEngine {
                 .filter(|t| t.progress >= 100.0 || t.completed_at.is_some())
                 .count(),
             total_downloaded_all_time: torrents.iter().map(|t| t.downloaded_bytes).sum(),
+            total_uploaded_all_time: torrents.iter().map(|t| t.uploaded_bytes).sum(),
             restored_torrents: self.restored.load(Ordering::SeqCst),
             resumed_torrents: self.resumed.load(Ordering::SeqCst),
             checkpoint_at: self.checkpoint_at.load(Ordering::SeqCst),
@@ -1513,6 +1828,11 @@ impl TorrentEngine {
         stats.disk_total_bytes = total;
 
         let purges = self.purge_reports().await;
+        stats.global_ratio = if stats.total_downloaded_all_time > 0 {
+            (stats.total_uploaded_all_time as f64 / stats.total_downloaded_all_time as f64) as f32
+        } else {
+            0.0
+        };
         Ok(TorrentSnapshot {
             torrents,
             stats,
@@ -1559,9 +1879,7 @@ impl TorrentEngine {
 
         match preview.raw_bencode_base64.as_deref() {
             Some(encoded) => {
-                let bytes = BASE64
-                    .decode(encoded.trim())
-                    .map_err(|e| format!("invalid .torrent payload: {e}"))?;
+                let bytes = decode_torrent_payload(encoded, "torrent payload")?;
                 if start_over {
                     self.wipe_existing_payload(&session, &bytes, &base_dir)
                         .await?;
@@ -1654,9 +1972,7 @@ impl TorrentEngine {
         let Some(encoded) = preview.raw_bencode_base64.as_deref() else {
             return Ok(None);
         };
-        let bytes = BASE64
-            .decode(encoded.trim())
-            .map_err(|e| format!("invalid .torrent payload: {e}"))?;
+        let bytes = decode_torrent_payload(encoded, "torrent payload")?;
 
         let settings = self.settings.read().await.clone();
         // Deliberately not `resolve_download_dir`: inspecting a destination must never create
@@ -1754,6 +2070,12 @@ impl TorrentEngine {
                     files: Vec::new(),
                     attempts: 0,
                     resolving: false,
+                    cancel: Arc::new(AtomicU8::new(PENDING_ACTIVE)),
+                    category: String::new(),
+                    tags: Vec::new(),
+                    sequential: false,
+                    download_limit: 0,
+                    upload_limit: 0,
                 });
             entry.name = name;
             entry.magnet_uri = magnet_uri;
@@ -1789,7 +2111,7 @@ impl TorrentEngine {
 
     /// Fetch a queued magnet's metadata from the swarm, then hand it to librqbit.
     async fn resolve_pending(&self, info_hash: String, only_files: Option<Vec<usize>>) {
-        let (magnet_uri, output_dir) = {
+        let (magnet_uri, output_dir, cancel) = {
             let mut pending = self.pending.lock().await;
             let Some(entry) = pending.get_mut(&info_hash) else {
                 return;
@@ -1799,19 +2121,34 @@ impl TorrentEngine {
             }
             entry.resolving = true;
             entry.error = None;
-            (entry.magnet_uri.clone(), entry.output_dir.clone())
+            (
+                entry.magnet_uri.clone(),
+                entry.output_dir.clone(),
+                entry.cancel.clone(),
+            )
         };
+        let cancel_state = || cancel.load(Ordering::SeqCst);
+        let is_cancelled = || cancel_state() != PENDING_ACTIVE;
 
         let session = match self.session().await {
             Ok(session) => session,
             Err(err) => {
-                self.fail_pending(&info_hash, err).await;
+                if !is_cancelled() {
+                    self.fail_pending(&info_hash, err).await;
+                }
                 return;
             }
         };
 
         let mut last_error = String::new();
         for attempt in 1..=PENDING_RESOLVE_ATTEMPTS {
+            if is_cancelled() {
+                log::info!(
+                    "queued magnet {} was removed; stopping metadata resolution",
+                    short_hash(&info_hash)
+                );
+                return;
+            }
             let response = tokio::time::timeout(
                 PENDING_RESOLVE_TIMEOUT,
                 session.add_torrent(
@@ -1826,6 +2163,13 @@ impl TorrentEngine {
 
             match response {
                 Ok(Ok(AddTorrentResponse::ListOnly(response))) => {
+                    if is_cancelled() {
+                        log::info!(
+                            "queued magnet {} was removed during metadata resolution",
+                            short_hash(&info_hash)
+                        );
+                        return;
+                    }
                     // Publish the real name, size and file list right away so the queued
                     // entry stops looking like a placeholder while it starts.
                     let preview = preview_from_info(
@@ -1836,6 +2180,13 @@ impl TorrentEngine {
                         None,
                     );
                     self.publish_pending_metadata(&info_hash, &preview).await;
+                    if is_cancelled() {
+                        log::info!(
+                            "queued magnet {} was removed before it could be added",
+                            short_hash(&info_hash)
+                        );
+                        return;
+                    }
 
                     match self
                         .add_resolved(
@@ -1848,6 +2199,21 @@ impl TorrentEngine {
                         .await
                     {
                         Ok(item) => {
+                            // The user may have deleted the queued magnet while the add was in
+                            // flight; roll the handle back instead of letting it reappear.
+                            let state = cancel_state();
+                            if state != PENDING_ACTIVE {
+                                let purge = state == PENDING_CANCELLED_PURGE_FILES;
+                                self.cleanup_resolved_after_cancel(
+                                    &session, &info_hash, &item.name, purge,
+                                )
+                                .await;
+                                log::info!(
+                                    "queued magnet {} was removed during add; rolled back",
+                                    short_hash(&info_hash)
+                                );
+                                return;
+                            }
                             self.pending.lock().await.remove(&info_hash);
                             log::info!(
                                 "magnet {} resolved on attempt {attempt}: {}",
@@ -1857,6 +2223,9 @@ impl TorrentEngine {
                             return;
                         }
                         Err(err) => {
+                            if is_cancelled() {
+                                return;
+                            }
                             // Metadata is fine; the failure is in adding the torrent.
                             // Re-resolving would not help, so report it instead of looping.
                             last_error = err;
@@ -1871,6 +2240,13 @@ impl TorrentEngine {
                 }
             }
 
+            if is_cancelled() {
+                log::info!(
+                    "queued magnet {} was removed; abandoning resolution retries",
+                    short_hash(&info_hash)
+                );
+                return;
+            }
             log::warn!(
                 "magnet {} attempt {attempt}/{PENDING_RESOLVE_ATTEMPTS} failed: {last_error}",
                 short_hash(&info_hash)
@@ -1880,7 +2256,79 @@ impl TorrentEngine {
             }
         }
 
+        if is_cancelled() {
+            return;
+        }
         self.fail_pending(&info_hash, last_error).await;
+    }
+
+    /// Undo a resolved magnet that was added to the session after the user removed it from the
+    /// queue. Removes the handle from librqbit and cleans its bookkeeping; when the delete
+    /// asked for files to be purged, starts the payload wipe as well.
+    async fn cleanup_resolved_after_cancel(
+        &self,
+        session: &Arc<Session>,
+        info_hash: &str,
+        fallback_name: &str,
+        purge_files: bool,
+    ) -> bool {
+        let Some((id, handle)) = Self::find_handle(session, info_hash) else {
+            return false;
+        };
+        let payload: Vec<(PathBuf, u64)> = handle
+            .with_metadata(|metadata| {
+                metadata
+                    .info
+                    .iter_file_details()
+                    .filter(|details| !details.attrs().padding)
+                    .map(|details| (details.filename.to_pathbuf(), details.len))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let output_dir = handle.output_folder().to_path_buf();
+        let name = self
+            .meta_cache
+            .lock()
+            .await
+            .get(info_hash)
+            .map(|meta| meta.name.clone())
+            .or_else(|| handle.name())
+            .unwrap_or_else(|| {
+                if fallback_name.trim().is_empty() {
+                    format!("Torrent {}", short_hash(info_hash))
+                } else {
+                    fallback_name.to_string()
+                }
+            });
+
+        let released = tokio::time::timeout(
+            REMOVE_TIMEOUT,
+            session.delete(TorrentIdOrHash::Id(id), false),
+        )
+        .await;
+        if !matches!(released, Ok(Ok(()))) {
+            log::warn!(
+                "cancelled magnet {} could not be released from the session",
+                short_hash(info_hash)
+            );
+            return false;
+        }
+
+        self.extras.lock().await.remove(info_hash);
+        self.meta_cache.lock().await.remove(info_hash);
+        self.progress_watch.lock().await.remove(info_hash);
+        self.swarm.lock().await.remove(info_hash);
+        self.pending_rearm.lock().await.remove(info_hash);
+        {
+            let _schedule = self.priority_schedule.lock().await;
+            self.priority_deferred.lock().await.remove(info_hash);
+            self.priority_bypass.lock().await.remove(info_hash);
+        }
+        self.persist_state().await;
+        if purge_files {
+            self.spawn_purge(info_hash, name, output_dir, payload).await;
+        }
+        true
     }
 
     /// Keep the queued entry in sync with the metadata the swarm just delivered.
@@ -1966,12 +2414,25 @@ impl TorrentEngine {
             );
         }
 
+        let pending_entry = self.pending.lock().await.get(&info_hash).cloned();
+        let settings = self.settings.read().await.clone();
+        let pending_limits = pending_entry
+            .as_ref()
+            .map(|entry| (entry.download_limit, entry.upload_limit))
+            .unwrap_or((0, 0));
         let mut opts = AddTorrentOptions {
             paused: false,
             output_folder: Some(output_dir.to_string_lossy().to_string()),
             // Needed to resume/seed over files that already exist on disk.
             overwrite: true,
             only_files: only_files.clone(),
+            ratelimits: limits_config(pending_limits.0, pending_limits.1),
+            peer_limit: if settings.peer_limit > 0 {
+                Some(settings.peer_limit as usize)
+            } else {
+                None
+            },
+            disable_trackers: !settings.trackers_enabled,
             ..Default::default()
         };
 
@@ -2014,6 +2475,7 @@ impl TorrentEngine {
             magnet_uri,
             // A freshly added torrent is started immediately, so remember that intent.
             resume_on_start: true,
+            sequential: settings.sequential_download,
             ..Default::default()
         };
         if was_already_managed {
@@ -2022,14 +2484,25 @@ impl TorrentEngine {
                 extras = previous;
                 extras.resume_on_start = true;
             }
+        } else if let Some(pending) = pending_entry {
+            // Carry the metadata the add dialog or a queued magnet collected.
+            extras.category = pending.category;
+            extras.tags = pending.tags;
+            extras.sequential = pending.sequential;
+            extras.download_limit = pending.download_limit;
+            extras.upload_limit = pending.upload_limit;
         }
 
         let stats = handle.stats();
         fill_trackers(&handle, &mut extras);
         // The bencoded metadata never carries a magnet's `tr=` list, so keep the announce
         // URLs the link declared: the tracker scrape (seeds/leechers) needs them.
-        if extras.trackers.is_empty() && !magnet_trackers.is_empty() {
-            extras.trackers = magnet_trackers;
+        if !magnet_trackers.is_empty() {
+            for tracker in magnet_trackers {
+                if !extras.trackers.iter().any(|existing| existing == &tracker) {
+                    extras.trackers.push(tracker);
+                }
+            }
         }
         let cached = CachedMeta::from_handle(&handle).map(Arc::new);
         if let Some(cached) = cached.as_ref() {
@@ -2116,6 +2589,22 @@ impl TorrentEngine {
                 })?;
             resumed.map_err(|e| format!("cannot resume torrent: {e}"))?;
         }
+        {
+            // An explicit play overrides the priority queue until the next priority change.
+            let _schedule = self.priority_schedule.lock().await;
+            self.priority_deferred.lock().await.remove(info_hash);
+            self.queue_deferred.lock().await.remove(info_hash);
+            self.priority_bypass
+                .lock()
+                .await
+                .insert(info_hash.to_string());
+        }
+        {
+            let mut map = self.extras.lock().await;
+            if let Some(extras) = map.get_mut(info_hash) {
+                extras.seed_limit_reached = false;
+            }
+        }
         self.set_resume_intent(info_hash, true).await;
         // A freshly started swarm wants fresh numbers, not the ones from ten minutes ago.
         self.refresh_swarm(info_hash).await;
@@ -2138,6 +2627,15 @@ impl TorrentEngine {
                 })?;
             paused.map_err(|e| format!("cannot pause torrent: {e}"))?;
         }
+        {
+            // A deliberate pause also cancels any priority deferral: the scheduler must never
+            // resume a torrent the user parked by hand.
+            let _schedule = self.priority_schedule.lock().await;
+            self.priority_deferred.lock().await.remove(info_hash);
+            self.queue_deferred.lock().await.remove(info_hash);
+            self.priority_bypass.lock().await.remove(info_hash);
+        }
+        self.cancel_sequential_task(info_hash).await;
         self.set_resume_intent(info_hash, false).await;
         self.item_for(info_hash).await
     }
@@ -2285,30 +2783,539 @@ impl TorrentEngine {
         })?;
         released.map_err(|e| format!("cannot restart torrent for recheck: {e}"))?;
 
-        let opts = AddTorrentOptions {
-            paused: was_paused,
-            only_files,
-            output_folder: Some(output_folder),
-            overwrite: true,
-            ..Default::default()
-        };
-        let re_added = tokio::time::timeout(
-            CONTROL_TIMEOUT,
-            session.add_torrent(AddTorrent::from_bytes(torrent_bytes), Some(opts)),
-        )
-        .await
-        .map_err(|_| {
-            format!(
-                "the engine did not queue {} for verification in time",
-                short_hash(info_hash)
+        // Re-add is retried because the handle has already been dropped: one transient librqbit
+        // error must not silently turn a recheck into a deleted torrent. It is added paused
+        // first so an unwanted start cannot race the recheck, then resumed to its prior state.
+        let mut last_error = String::new();
+        let mut restored = false;
+        for attempt in 1..=2 {
+            let opts = AddTorrentOptions {
+                paused: true,
+                only_files: only_files.clone(),
+                output_folder: Some(output_folder.clone()),
+                overwrite: true,
+                ..Default::default()
+            };
+            let re_added = tokio::time::timeout(
+                CONTROL_TIMEOUT,
+                session.add_torrent(AddTorrent::from_bytes(torrent_bytes.clone()), Some(opts)),
             )
-        })?;
-        re_added.map_err(|e| format!("cannot re-add torrent for recheck: {e}"))?;
+            .await;
+            match re_added {
+                Ok(Ok(_)) => {
+                    restored = true;
+                    break;
+                }
+                Err(_) => {
+                    // The add may still have landed in the session despite the timeout.
+                    if Self::find_handle(&session, info_hash).is_some() {
+                        restored = true;
+                        break;
+                    }
+                    last_error = format!(
+                        "the engine did not queue {} for verification in time",
+                        short_hash(info_hash)
+                    );
+                }
+                Ok(Err(e)) => last_error = format!("cannot re-add torrent for recheck: {e}"),
+            }
+            log::warn!(
+                "recheck re-add for {} attempt {attempt}/2 failed: {last_error}",
+                short_hash(info_hash)
+            );
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+        }
+        if !restored {
+            return Err(format!(
+                "{last_error}; {} could not be restored to the queue, re-add it from its .torrent file or magnet link",
+                short_hash(info_hash)
+            ));
+        }
+
+        if !was_paused {
+            if let Some((_, handle)) = Self::find_handle(&session, info_hash) {
+                let resumed = tokio::time::timeout(CONTROL_TIMEOUT, session.unpause(&handle)).await;
+                if !matches!(resumed, Ok(Ok(()))) {
+                    return Err(format!(
+                        "{} was restored for verification but could not be resumed; press play to continue",
+                        short_hash(info_hash)
+                    ));
+                }
+            }
+        }
 
         // The re-check resets the watchdog: the hash pass is progress, not a stall.
         self.progress_watch.lock().await.remove(info_hash);
 
         Ok(())
+    }
+
+    /// Drop a managed swarm and re-add it with its current per-torrent options, keeping the
+    /// output folder, file selection and paused/running intent. This is how librqbit applies
+    /// live per-torrent rate limits, custom trackers and a forced reannounce (its per-add
+    /// options are immutable after the swarm is created).
+    async fn readd_managed(&self, info_hash: &str) -> Result<(), String> {
+        let session = self.session().await?;
+        let (id, handle) = Self::find_handle(&session, info_hash)
+            .ok_or_else(|| format!("torrent {info_hash} is not managed by this session"))?;
+
+        let torrent_bytes = handle
+            .with_metadata(|metadata| metadata.torrent_bytes.clone())
+            .map_err(|e| format!("torrent metadata is not available yet: {e}"))?;
+        let output_folder = handle.output_folder().to_string_lossy().to_string();
+        let only_files = handle.only_files();
+        let stats = handle.stats();
+        let was_paused = matches!(stats.state, TorrentStatsState::Paused);
+        let settings = self.settings.read().await.clone();
+        let extras = self
+            .extras
+            .lock()
+            .await
+            .get(info_hash)
+            .cloned()
+            .unwrap_or_default();
+        let trackers = if extras.trackers.is_empty() {
+            None
+        } else {
+            Some(extras.trackers.clone())
+        };
+
+        let released = tokio::time::timeout(
+            REMOVE_TIMEOUT,
+            session.delete(TorrentIdOrHash::Id(id), false),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "the engine did not release {} in time",
+                short_hash(info_hash)
+            )
+        })?;
+        released.map_err(|e| format!("cannot restart torrent to apply changes: {e}"))?;
+
+        let mut last_error = String::new();
+        let mut restored = false;
+        for attempt in 1..=2 {
+            let opts = AddTorrentOptions {
+                paused: true,
+                only_files: only_files.clone(),
+                output_folder: Some(output_folder.clone()),
+                overwrite: true,
+                ratelimits: limits_config(extras.download_limit, extras.upload_limit),
+                peer_limit: if settings.peer_limit > 0 {
+                    Some(settings.peer_limit as usize)
+                } else {
+                    None
+                },
+                disable_trackers: !settings.trackers_enabled,
+                trackers: trackers.clone(),
+                ..Default::default()
+            };
+            let re_added = tokio::time::timeout(
+                CONTROL_TIMEOUT,
+                session.add_torrent(AddTorrent::from_bytes(torrent_bytes.clone()), Some(opts)),
+            )
+            .await;
+            match re_added {
+                Ok(Ok(_)) => {
+                    restored = true;
+                    break;
+                }
+                Err(_) => {
+                    if Self::find_handle(&session, info_hash).is_some() {
+                        restored = true;
+                        break;
+                    }
+                    last_error =
+                        format!("the engine did not queue {} in time", short_hash(info_hash));
+                }
+                Ok(Err(e)) => last_error = format!("cannot re-add torrent: {e}"),
+            }
+            log::warn!(
+                "re-add for {} attempt {attempt}/2 failed: {last_error}",
+                short_hash(info_hash)
+            );
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+        }
+        if !restored {
+            return Err(last_error);
+        }
+
+        if !was_paused {
+            if let Some((_, handle)) = Self::find_handle(&session, info_hash) {
+                let resumed = tokio::time::timeout(CONTROL_TIMEOUT, session.unpause(&handle)).await;
+                if !matches!(resumed, Ok(Ok(()))) {
+                    return Err(format!(
+                        "{} was restored but could not be resumed; press play to continue",
+                        short_hash(info_hash)
+                    ));
+                }
+            }
+        }
+
+        self.progress_watch.lock().await.remove(info_hash);
+        self.pending_rearm.lock().await.remove(info_hash);
+        Ok(())
+    }
+
+    /// Update persisted per-torrent metadata (category, tags, sequential order, speed caps).
+    /// Returns the fresh row for the UI. Speed limits are applied live by re-adding the swarm
+    /// when it is already managed; for a queued magnet they are stored and used on add.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_torrent_meta(
+        &self,
+        info_hash: &str,
+        category: Option<String>,
+        tags: Option<Vec<String>>,
+        sequential: Option<bool>,
+        download_limit: Option<u64>,
+        upload_limit: Option<u64>,
+    ) -> Result<TorrentItem, String> {
+        let mut limits_changed = false;
+        let mut sequential_changed = false;
+        let mut found = false;
+
+        {
+            let mut map = self.extras.lock().await;
+            if let Some(extras) = map.get_mut(info_hash) {
+                found = true;
+                let before_limits = (extras.download_limit, extras.upload_limit);
+                if let Some(category) = category.as_deref() {
+                    extras.category = category.trim().to_string();
+                }
+                if let Some(tags) = tags.as_ref() {
+                    let mut cleaned: Vec<String> = Vec::new();
+                    for tag in tags {
+                        let tag = tag.trim().trim_start_matches('#').to_string();
+                        if !tag.is_empty() && !cleaned.iter().any(|existing| existing == &tag) {
+                            cleaned.push(tag);
+                        }
+                    }
+                    extras.tags = cleaned;
+                }
+                if let Some(sequential) = sequential {
+                    if extras.sequential != sequential {
+                        extras.sequential = sequential;
+                        sequential_changed = true;
+                    }
+                }
+                if let Some(limit) = download_limit {
+                    extras.download_limit = limit;
+                }
+                if let Some(limit) = upload_limit {
+                    extras.upload_limit = limit;
+                }
+                limits_changed = before_limits != (extras.download_limit, extras.upload_limit);
+            }
+        }
+
+        if !found {
+            let mut pending = self.pending.lock().await;
+            if let Some(entry) = pending.get_mut(info_hash) {
+                found = true;
+                let before_limits = (entry.download_limit, entry.upload_limit);
+                if let Some(category) = category {
+                    entry.category = category.trim().to_string();
+                }
+                if let Some(tags) = tags {
+                    let mut cleaned: Vec<String> = Vec::new();
+                    for tag in tags {
+                        let tag = tag.trim().trim_start_matches('#').to_string();
+                        if !tag.is_empty() && !cleaned.iter().any(|existing| existing == &tag) {
+                            cleaned.push(tag);
+                        }
+                    }
+                    entry.tags = cleaned;
+                }
+                if let Some(sequential) = sequential {
+                    if entry.sequential != sequential {
+                        entry.sequential = sequential;
+                        sequential_changed = true;
+                    }
+                }
+                if let Some(limit) = download_limit {
+                    entry.download_limit = limit;
+                }
+                if let Some(limit) = upload_limit {
+                    entry.upload_limit = limit;
+                }
+                limits_changed = before_limits != (entry.download_limit, entry.upload_limit);
+            }
+        }
+
+        if !found {
+            return Err(format!("torrent {info_hash} is not in the queue"));
+        }
+
+        if limits_changed && Self::find_handle_unchecked(self, info_hash).is_some() {
+            self.readd_managed(info_hash).await?;
+        }
+        if sequential_changed {
+            if let Some(session) = self.session.get() {
+                self.sync_sequential_tasks(session).await;
+            }
+        }
+        self.persist_state().await;
+        self.fresh_item(info_hash).await
+    }
+
+    fn find_handle_unchecked(&self, info_hash: &str) -> Option<()> {
+        let session = self.session.get()?;
+        Self::find_handle(session, info_hash).map(|_| ())
+    }
+
+    async fn fresh_item(&self, info_hash: &str) -> Result<TorrentItem, String> {
+        let items = self.collect_items(Some(info_hash)).await?;
+        items
+            .into_iter()
+            .find(|item| item.info_hash == info_hash)
+            .ok_or_else(|| format!("torrent {info_hash} is no longer in the queue"))
+    }
+
+    /// Replace the user-added tracker list and force a reannounce by re-adding the swarm.
+    pub async fn set_custom_trackers(
+        &self,
+        info_hash: &str,
+        trackers: Vec<String>,
+    ) -> Result<TorrentItem, String> {
+        let mut cleaned: Vec<String> = Vec::new();
+        for tracker in trackers {
+            let tracker = tracker.trim().to_string();
+            if tracker.is_empty() {
+                continue;
+            }
+            let lower = tracker.to_ascii_lowercase();
+            let valid = lower.starts_with("udp://")
+                || lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("ws://")
+                || lower.starts_with("wss://");
+            if !valid {
+                return Err(format!("unsupported tracker URL: {tracker}"));
+            }
+            if !cleaned.iter().any(|existing| existing == &tracker) {
+                cleaned.push(tracker);
+            }
+        }
+
+        let mut managed = false;
+        {
+            let mut map = self.extras.lock().await;
+            if let Some(extras) = map.get_mut(info_hash) {
+                managed = true;
+                let mut combined: Vec<String> = extras
+                    .trackers
+                    .iter()
+                    .filter(|tracker| !extras.custom_trackers.iter().any(|c| c == *tracker))
+                    .cloned()
+                    .collect();
+                for tracker in &cleaned {
+                    if !combined.iter().any(|existing| existing == tracker) {
+                        combined.push(tracker.clone());
+                    }
+                }
+                extras.trackers = combined;
+                extras.custom_trackers = cleaned.clone();
+            }
+        }
+        if !managed {
+            let pending = self.pending.lock().await;
+            if pending.contains_key(info_hash) {
+                self.persist_state().await;
+                return self.fresh_item(info_hash).await;
+            }
+            return Err(format!("torrent {info_hash} is not in the queue"));
+        }
+
+        if Self::find_handle_unchecked(self, info_hash).is_some() {
+            self.readd_managed(info_hash).await?;
+        }
+        self.refresh_swarm(info_hash).await;
+        self.persist_state().await;
+        self.fresh_item(info_hash).await
+    }
+
+    /// Ask the trackers again right now (re-add announces immediately).
+    pub async fn force_reannounce(&self, info_hash: &str) -> Result<(), String> {
+        if Self::find_handle_unchecked(self, info_hash).is_some() {
+            self.readd_managed(info_hash).await?;
+        }
+        {
+            let mut map = self.swarm.lock().await;
+            if let Some(entry) = map.get_mut(info_hash) {
+                entry.checked_at = 0;
+                entry.in_flight = false;
+            }
+        }
+        self.refresh_swarm(info_hash).await;
+        Ok(())
+    }
+
+    /// Keep one sequential prefetch task per running torrent whose sequential flag is on.
+    async fn sync_sequential_tasks(&self, session: &Arc<Session>) {
+        let extras = self.extras.lock().await.clone();
+        let handles = Self::handles(session);
+        let mut tasks = self.sequential_tasks.lock().await;
+        let mut seen = HashSet::new();
+        for handle in handles {
+            let hash = handle.info_hash().as_string();
+            seen.insert(hash.clone());
+            let stats = handle.stats();
+            let want = !self.is_shutting_down()
+                && !stats.finished
+                && is_running(&stats)
+                && extras.get(&hash).map(|e| e.sequential).unwrap_or(false);
+            if want {
+                if !tasks.contains_key(&hash) {
+                    let flag = Arc::new(AtomicBool::new(true));
+                    tasks.insert(hash.clone(), flag.clone());
+                    let engine = self.clone();
+                    let session = session.clone();
+                    let info_hash = hash.clone();
+                    tauri::async_runtime::spawn(async move {
+                        engine
+                            .run_sequential_prefetch(session, info_hash, flag)
+                            .await;
+                    });
+                }
+            } else if let Some(flag) = tasks.remove(&hash) {
+                flag.store(false, Ordering::SeqCst);
+            }
+        }
+        tasks.retain(|hash, flag| {
+            if seen.contains(hash) {
+                true
+            } else {
+                flag.store(false, Ordering::SeqCst);
+                false
+            }
+        });
+    }
+
+    async fn run_sequential_prefetch(
+        &self,
+        session: Arc<Session>,
+        info_hash: String,
+        flag: Arc<AtomicBool>,
+    ) {
+        use tokio::io::AsyncReadExt;
+
+        let Some((_, handle)) = Self::find_handle(&session, &info_hash) else {
+            self.sequential_tasks.lock().await.remove(&info_hash);
+            return;
+        };
+        let mut file_ids = handle.only_files().unwrap_or_default();
+        if file_ids.is_empty() {
+            file_ids = handle
+                .with_metadata(|metadata| {
+                    metadata
+                        .info
+                        .iter_file_details()
+                        .enumerate()
+                        .filter(|(_, details)| !details.attrs().padding)
+                        .map(|(index, _)| index)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+        }
+        let api = Api::new(session.clone(), None);
+        'files: for file_id in file_ids {
+            if !flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(idx) = TorrentIdOrHash::try_from(info_hash.as_str()) else {
+                break;
+            };
+            let mut stream = match api.api_stream(idx, file_id).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    log::debug!("sequential prefetch {info_hash} file {file_id}: {err}");
+                    break;
+                }
+            };
+            let mut buf = vec![0u8; 128 * 1024];
+            loop {
+                if !flag.load(Ordering::SeqCst) {
+                    break 'files;
+                }
+                match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(_)) => break 'files,
+                    Err(_) => continue,
+                }
+            }
+        }
+        let mut tasks = self.sequential_tasks.lock().await;
+        if tasks
+            .get(&info_hash)
+            .map(|existing| Arc::ptr_eq(existing, &flag))
+            .unwrap_or(false)
+        {
+            tasks.remove(&info_hash);
+        }
+    }
+
+    /// Ensure the loopback HTTP streaming bridge is listening and return its port.
+    async fn ensure_stream_server(&self) -> Result<u16, String> {
+        let mut guard = self.stream_port.lock().await;
+        if let Some(port) = *guard {
+            return Ok(port);
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("cannot start the streaming bridge: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("cannot read the streaming bridge address: {e}"))?
+            .port();
+        *guard = Some(port);
+        let engine = self.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((socket, _)) => {
+                        let engine = engine.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(err) = serve_stream_connection(engine, socket).await {
+                                log::debug!("stream bridge connection ended: {err}");
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        log::warn!("streaming bridge stopped accepting: {err}");
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(port)
+    }
+
+    /// Local HTTP URL for one payload file, serviced by librqbit's sequential `FileStream`.
+    pub async fn stream_file(&self, info_hash: &str, file_id: usize) -> Result<String, String> {
+        let session = self.session().await?;
+        let (_, handle) = Self::find_handle(&session, info_hash)
+            .ok_or_else(|| format!("torrent {info_hash} is not managed by this session"))?;
+        if matches!(handle.stats().state, TorrentStatsState::Paused) {
+            return Err("Start the torrent before streaming its payload".to_string());
+        }
+        let file_name = self
+            .meta_cache
+            .lock()
+            .await
+            .get(info_hash)
+            .and_then(|meta| meta.files.get(file_id).map(|file| file.name.clone()))
+            .unwrap_or_else(|| format!("payload-{file_id}"));
+        let port = self.ensure_stream_server().await?;
+        Ok(format!(
+            "http://127.0.0.1:{port}/stream/{info_hash}/{file_id}/{}",
+            percent_encode(&file_name)
+        ))
     }
 
     /// Remove a torrent from the session, optionally erasing its payload from disk.
@@ -2328,10 +3335,19 @@ impl TorrentEngine {
             return Ok(());
         }
 
-        // A queued magnet never reached librqbit: dropping it from the queue is enough.
+        // A queued magnet never reached librqbit: dropping it from the queue is enough,
+        // unless its resolver has already handed it to librqbit while we were looking away.
         {
             let mut pending = self.pending.lock().await;
             if let Some(entry) = pending.remove(info_hash) {
+                entry.cancel.store(
+                    if delete_files {
+                        PENDING_CANCELLED_PURGE_FILES
+                    } else {
+                        PENDING_CANCELLED_KEEP_FILES
+                    },
+                    Ordering::SeqCst,
+                );
                 drop(pending);
                 log::info!("dropped queued magnet {}", short_hash(info_hash));
                 // No metadata means no known payload paths: never guess at a folder to erase.
@@ -2342,6 +3358,18 @@ impl TorrentEngine {
                     );
                 }
                 self.persist_state().await;
+                // If resolution raced past the cancel and added a handle, remove it so the
+                // deleted magnet cannot reappear in the list.
+                let session = self.session.get().cloned();
+                if let Some(session) = session {
+                    self.cleanup_resolved_after_cancel(
+                        &session,
+                        &entry.info_hash,
+                        &entry.name,
+                        delete_files,
+                    )
+                    .await;
+                }
                 return Ok(());
             }
         }
@@ -2389,6 +3417,11 @@ impl TorrentEngine {
         self.progress_watch.lock().await.remove(info_hash);
         self.swarm.lock().await.remove(info_hash);
         self.pending_rearm.lock().await.remove(info_hash);
+        {
+            let _schedule = self.priority_schedule.lock().await;
+            self.priority_deferred.lock().await.remove(info_hash);
+            self.priority_bypass.lock().await.remove(info_hash);
+        }
         self.persist_state().await;
 
         if delete_files {
@@ -2415,19 +3448,27 @@ impl TorrentEngine {
             Arc::new(std::sync::Mutex::new(None));
         let finished = Arc::new(AtomicBool::new(false));
 
-        self.purging.lock().await.insert(
-            info_hash.to_string(),
-            PurgeJob {
-                info_hash: info_hash.to_string(),
-                name: name.clone(),
-                dir: dir.clone(),
-                started_at: Instant::now(),
-                files_total,
-                progress: progress.clone(),
-                outcome: outcome.clone(),
-                finished: finished.clone(),
-            },
-        );
+        {
+            let mut jobs = self.purging.lock().await;
+            // A cancel rollback and a manual delete can both reach this point for one torrent;
+            // only one walker may own the payload.
+            if jobs.contains_key(info_hash) {
+                return;
+            }
+            jobs.insert(
+                info_hash.to_string(),
+                PurgeJob {
+                    info_hash: info_hash.to_string(),
+                    name: name.clone(),
+                    dir: dir.clone(),
+                    started_at: Instant::now(),
+                    files_total,
+                    progress: progress.clone(),
+                    outcome: outcome.clone(),
+                    finished: finished.clone(),
+                },
+            );
+        }
 
         let purge_id = info_hash.to_string();
         tauri::async_runtime::spawn(async move {
@@ -2561,6 +3602,24 @@ impl TorrentEngine {
                 extras.resume_on_start = false;
             }
         }
+        {
+            let _schedule = self.priority_schedule.lock().await;
+            self.priority_deferred.lock().await.clear();
+            self.queue_deferred.lock().await.clear();
+            self.priority_bypass.lock().await.clear();
+        }
+        {
+            let tasks: Vec<Arc<AtomicBool>> = self
+                .sequential_tasks
+                .lock()
+                .await
+                .drain()
+                .map(|(_, flag)| flag)
+                .collect();
+            for flag in tasks {
+                flag.store(false, Ordering::SeqCst);
+            }
+        }
         self.pending_rearm.lock().await.clear();
         self.persist_state().await;
         if failures > 0 {
@@ -2572,13 +3631,14 @@ impl TorrentEngine {
     /// Resume every torrent in the session.
     pub async fn resume_all(&self) -> Result<(), String> {
         let session = self.session().await?;
+        let handles = Self::handles(&session);
         let mut failures = 0usize;
-        for handle in Self::handles(&session) {
+        for handle in handles.iter() {
             // Already transferring: nothing to do.
             if is_running(&handle.stats()) {
                 continue;
             }
-            let resumed = tokio::time::timeout(CONTROL_TIMEOUT, session.unpause(&handle))
+            let resumed = tokio::time::timeout(CONTROL_TIMEOUT, session.unpause(handle))
                 .await
                 .map(|result| result.is_ok())
                 .unwrap_or(false);
@@ -2587,9 +3647,20 @@ impl TorrentEngine {
             }
         }
         {
+            // "Resume all" is an explicit override: every torrent runs until a priority is set.
+            let _schedule = self.priority_schedule.lock().await;
+            self.priority_deferred.lock().await.clear();
+            self.queue_deferred.lock().await.clear();
+            let mut bypass = self.priority_bypass.lock().await;
+            for handle in handles.iter() {
+                bypass.insert(handle.info_hash().as_string());
+            }
+        }
+        {
             let mut map = self.extras.lock().await;
             for extras in map.values_mut() {
                 extras.resume_on_start = true;
+                extras.seed_limit_reached = false;
             }
         }
         self.persist_state().await;
@@ -2599,7 +3670,294 @@ impl TorrentEngine {
         Ok(())
     }
 
-    /// Persist a queue priority (`High` / `Normal` / `Low`) for the torrent.
+    /// Cancel a sequential prefetch task (if any) for one torrent.
+    async fn cancel_sequential_task(&self, info_hash: &str) {
+        if let Some(flag) = self.sequential_tasks.lock().await.remove(info_hash) {
+            flag.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Enforce `max_concurrent_downloads`: live downloads beyond the cap are parked in
+    /// priority order (then oldest first) and resumed automatically as slots free up.
+    /// Torrents the user paused are never touched, and seeding is not counted.
+    async fn reconcile_queue(&self, session: &Arc<Session>) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let limit = self.settings.read().await.max_concurrent_downloads as usize;
+        let _schedule = self.priority_schedule.lock().await;
+        let extras = self.extras.lock().await.clone();
+        let purging: HashSet<String> = self.purging.lock().await.keys().cloned().collect();
+        let rearming: HashSet<String> = self.pending_rearm.lock().await.keys().cloned().collect();
+        let priority_deferred = self.priority_deferred.lock().await.clone();
+        let mut deferred = self.queue_deferred.lock().await.clone();
+        let deferred_before = deferred.clone();
+
+        struct Entry {
+            hash: String,
+            handle: Arc<ManagedTorrent>,
+            rank: u8,
+            created_at: i64,
+            active: bool,
+            paused: bool,
+            done: bool,
+        }
+
+        let mut entries = Vec::new();
+        for handle in Self::handles(session) {
+            let hash = handle.info_hash().as_string();
+            if purging.contains(&hash) || rearming.contains(&hash) {
+                continue;
+            }
+            let stats = handle.stats();
+            let (rank, created_at) = extras
+                .get(&hash)
+                .map(|e| (Self::priority_rank(&e.priority), e.created_at))
+                .unwrap_or((1, 0));
+            let active = !stats.finished
+                && matches!(
+                    stats.state,
+                    TorrentStatsState::Live | TorrentStatsState::Initializing { paused: false }
+                );
+            let paused = matches!(stats.state, TorrentStatsState::Paused);
+            let done = stats.finished || matches!(stats.state, TorrentStatsState::Error);
+            entries.push(Entry {
+                hash,
+                handle,
+                rank,
+                created_at,
+                active,
+                paused,
+                done,
+            });
+        }
+
+        deferred.retain(|hash| {
+            entries
+                .iter()
+                .any(|e| e.hash == *hash && !e.done && !priority_deferred.contains(&e.hash))
+        });
+
+        if limit == 0 {
+            // Queue disabled: release everything the queue parked.
+            for hash in deferred.iter() {
+                if let Some(entry) = entries.iter().find(|e| e.hash == *hash && e.paused) {
+                    let _ =
+                        tokio::time::timeout(CONTROL_TIMEOUT, session.unpause(&entry.handle)).await;
+                }
+            }
+            if !deferred.is_empty() {
+                self.queue_deferred.lock().await.clear();
+            }
+            return;
+        }
+
+        let mut active_slots: Vec<&Entry> = entries
+            .iter()
+            .filter(|e| !e.done && e.active && !deferred.contains(&e.hash))
+            .collect();
+        active_slots.sort_by(|a, b| {
+            b.rank
+                .cmp(&a.rank)
+                .then(a.created_at.cmp(&b.created_at))
+                .then(a.hash.cmp(&b.hash))
+        });
+
+        if active_slots.len() > limit {
+            for entry in active_slots.into_iter().skip(limit) {
+                let paused = tokio::time::timeout(CONTROL_TIMEOUT, session.pause(&entry.handle))
+                    .await
+                    .map(|result| result.is_ok())
+                    .unwrap_or(false);
+                if paused {
+                    deferred.insert(entry.hash.clone());
+                    log::info!(
+                        "queue parked {} (max {} concurrent downloads)",
+                        entry.hash,
+                        limit
+                    );
+                }
+            }
+        }
+
+        let running = entries
+            .iter()
+            .filter(|e| !e.done && e.active && !deferred.contains(&e.hash))
+            .count();
+        if running < limit {
+            let mut waiting: Vec<&Entry> = entries
+                .iter()
+                .filter(|e| {
+                    deferred.contains(&e.hash) && e.paused && !priority_deferred.contains(&e.hash)
+                })
+                .collect();
+            waiting.sort_by(|a, b| {
+                b.rank
+                    .cmp(&a.rank)
+                    .then(a.created_at.cmp(&b.created_at))
+                    .then(a.hash.cmp(&b.hash))
+            });
+            for entry in waiting.into_iter().take(limit - running) {
+                let resumed = tokio::time::timeout(CONTROL_TIMEOUT, session.unpause(&entry.handle))
+                    .await
+                    .map(|result| result.is_ok())
+                    .unwrap_or(false);
+                if resumed {
+                    deferred.remove(&entry.hash);
+                    log::info!("queue resumed {} (download slot available)", entry.hash);
+                }
+            }
+        }
+
+        // A torrent that started outside the scheduler no longer counts as queued.
+        let running_hashes: Vec<String> = entries
+            .iter()
+            .filter(|e| e.active && deferred.contains(&e.hash))
+            .map(|e| e.hash.clone())
+            .collect();
+        for hash in running_hashes {
+            deferred.remove(&hash);
+        }
+
+        if deferred != deferred_before {
+            *self.queue_deferred.lock().await = deferred;
+        }
+    }
+
+    fn priority_rank(priority: &str) -> u8 {
+        match priority {
+            "High" => 2,
+            "Normal" => 1,
+            _ => 0,
+        }
+    }
+
+    /// Apply download priority for real: while any torrent in a higher tier is downloading,
+    /// active downloads in lower tiers are parked and remembered; they resume by themselves
+    /// once the higher tier stops downloading (finishes, is paused, or is removed).
+    ///
+    /// With the default (every torrent `Normal`) this is a no-op. Torrents the user started
+    /// by hand are exempt until the next explicit priority change, so a manual play is never
+    /// fought by the queue. Seeding and finished torrents are never touched.
+    async fn reconcile_priorities(&self, session: &Arc<Session>) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let _schedule = self.priority_schedule.lock().await;
+        let extras = self.extras.lock().await.clone();
+        let purging: HashSet<String> = self.purging.lock().await.keys().cloned().collect();
+        let rearming: HashSet<String> = self.pending_rearm.lock().await.keys().cloned().collect();
+        let bypass = self.priority_bypass.lock().await.clone();
+        let mut deferred = self.priority_deferred.lock().await.clone();
+        let deferred_before = deferred.clone();
+
+        struct Candidate {
+            hash: String,
+            handle: Arc<ManagedTorrent>,
+            rank: u8,
+            active: bool,
+            paused: bool,
+            done: bool,
+        }
+
+        let handles = Self::handles(session);
+        let mut candidates = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let hash = handle.info_hash().as_string();
+            if purging.contains(&hash) || rearming.contains(&hash) {
+                continue;
+            }
+            let stats = handle.stats();
+            let rank = Self::priority_rank(
+                extras
+                    .get(&hash)
+                    .map(|entry| entry.priority.as_str())
+                    .unwrap_or("Normal"),
+            );
+            let active = !stats.finished
+                && matches!(
+                    stats.state,
+                    TorrentStatsState::Live | TorrentStatsState::Initializing { paused: false }
+                );
+            let paused = matches!(stats.state, TorrentStatsState::Paused);
+            let done = stats.finished || matches!(stats.state, TorrentStatsState::Error);
+            candidates.push(Candidate {
+                hash,
+                handle,
+                rank,
+                active,
+                paused,
+                done,
+            });
+        }
+
+        // Forget deferrals for torrents that are gone, finished, errored, or overridden; a
+        // stale entry must never cause a surprise resume later.
+        deferred.retain(|hash| {
+            !bypass.contains(hash) && candidates.iter().any(|c| c.hash == *hash && !c.done)
+        });
+
+        let target_rank = candidates
+            .iter()
+            .filter(|c| {
+                !c.done && !bypass.contains(&c.hash) && (c.active || deferred.contains(&c.hash))
+            })
+            .map(|c| c.rank)
+            .max();
+
+        if let Some(target_rank) = target_rank {
+            for candidate in &candidates {
+                if bypass.contains(&candidate.hash) || candidate.done {
+                    continue;
+                }
+                let is_deferred = deferred.contains(&candidate.hash);
+                if candidate.rank < target_rank {
+                    if candidate.active {
+                        let paused =
+                            tokio::time::timeout(CONTROL_TIMEOUT, session.pause(&candidate.handle))
+                                .await
+                                .map(|result| result.is_ok())
+                                .unwrap_or(false);
+                        if paused {
+                            deferred.insert(candidate.hash.clone());
+                            log::info!(
+                                "priority scheduler deferred {} (tier {}) for a higher-priority download",
+                                short_hash(&candidate.hash),
+                                candidate.rank
+                            );
+                        }
+                    }
+                    // Parked and lower tier: stays parked until the higher tier clears.
+                } else if is_deferred && candidate.paused {
+                    let resumed =
+                        tokio::time::timeout(CONTROL_TIMEOUT, session.unpause(&candidate.handle))
+                            .await
+                            .map(|result| result.is_ok())
+                            .unwrap_or(false);
+                    if resumed {
+                        deferred.remove(&candidate.hash);
+                        log::info!(
+                            "priority scheduler resumed {} now that higher-priority downloads cleared",
+                            short_hash(&candidate.hash)
+                        );
+                    }
+                } else if is_deferred && candidate.active {
+                    // Something resumed it outside the scheduler; drop the stale mark.
+                    deferred.remove(&candidate.hash);
+                }
+            }
+        }
+
+        if deferred != deferred_before {
+            *self.priority_deferred.lock().await = deferred;
+        }
+    }
+
+    /// Persist a queue priority (`High` / `Normal` / `Low`) and apply it to live downloads.
+    ///
+    /// Priority is enforced by [`Self::reconcile_priorities`]: a High download preempts
+    /// Normal and Low downloads, a Normal download preempts Low ones, and preempted torrents
+    /// resume on their own once the higher tier finishes.
     pub async fn set_priority(&self, info_hash: &str, priority: &str) -> Result<(), String> {
         let normalized = match priority {
             "High" | "Normal" | "Low" => priority.to_string(),
@@ -2611,7 +3969,16 @@ impl TorrentEngine {
             let extras = map.entry(info_hash.to_string()).or_default();
             extras.priority = normalized;
         }
+        {
+            // Setting a priority is a scheduling instruction: previous manual overrides yield
+            // so the chosen tiers actually take effect across the queue.
+            let _schedule = self.priority_schedule.lock().await;
+            self.priority_bypass.lock().await.clear();
+        }
         self.persist_state().await;
+        if let Some(session) = self.session.get().cloned() {
+            self.reconcile_priorities(&session).await;
+        }
         Ok(())
     }
 
@@ -2953,13 +4320,21 @@ impl TorrentEngine {
         .await;
 
         match resolved {
-            Ok(Ok(AddTorrentResponse::ListOnly(response))) => Ok(preview_from_info(
-                &response.info,
-                response.info_hash.as_string(),
-                true,
-                Some(magnet_uri.to_string()),
-                Some(BASE64.encode(response.torrent_bytes.as_ref())),
-            )),
+            Ok(Ok(AddTorrentResponse::ListOnly(response))) => {
+                if response.torrent_bytes.len() > MAX_TORRENT_BYTES {
+                    return Err(format!(
+                        "the swarm returned metadata larger than the {} MiB limit",
+                        MAX_TORRENT_BYTES / (1024 * 1024)
+                    ));
+                }
+                Ok(preview_from_info(
+                    &response.info,
+                    response.info_hash.as_string(),
+                    true,
+                    Some(magnet_uri.to_string()),
+                    Some(BASE64.encode(response.torrent_bytes.as_ref())),
+                ))
+            }
             Ok(Ok(_)) => Err("the swarm returned an unexpected response".to_string()),
             Ok(Err(err)) => Err(format!("cannot resolve magnet metadata: {err}")),
             Err(_) => {
@@ -2983,9 +4358,7 @@ impl TorrentEngine {
         file_name: &str,
         content_base64: &str,
     ) -> Result<TorrentMetadataPreview, String> {
-        let bytes = BASE64
-            .decode(content_base64.trim())
-            .map_err(|e| format!("{file_name} is not a valid base64 payload: {e}"))?;
+        let bytes = decode_torrent_payload(content_base64, file_name)?;
         if bytes.is_empty() {
             return Err(format!("{file_name} is empty"));
         }
@@ -3012,6 +4385,76 @@ impl TorrentEngine {
 // ---------------------------------------------------------------------
 // Free helpers
 // ---------------------------------------------------------------------
+
+/// Decode a base64 `.torrent` payload from the webview, rejecting oversized input before it
+/// can turn into a large allocation.
+fn decode_torrent_payload(encoded: &str, label: &str) -> Result<Vec<u8>, String> {
+    const MAX_ENCODED_LEN: usize = MAX_TORRENT_BYTES / 3 * 4 + 4;
+    let trimmed = encoded.trim();
+    if trimmed.len() > MAX_ENCODED_LEN {
+        return Err(format!(
+            "{label} is too large (limit {} MiB)",
+            MAX_TORRENT_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = BASE64
+        .decode(trimmed)
+        .map_err(|e| format!("{label} is not a valid base64 payload: {e}"))?;
+    if bytes.len() > MAX_TORRENT_BYTES {
+        return Err(format!(
+            "{label} is too large (limit {} MiB)",
+            MAX_TORRENT_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Canonicalize the longest existing prefix of `path` and re-attach any missing tail.
+///
+/// Used for containment checks where the file may not exist yet (e.g. revealing a payload
+/// that has not been written). Symlinks and `..` in the existing prefix are resolved.
+fn resolve_for_comparison(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        let Some(name) = current.file_name() else {
+            return path.to_path_buf();
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            return path.to_path_buf();
+        };
+        if parent == current {
+            return path.to_path_buf();
+        }
+        current = parent.to_path_buf();
+        if let Ok(canonical) = fs::canonicalize(&current) {
+            let mut resolved = canonical;
+            for part in tail.iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+    }
+}
+
+/// Is `candidate` the same as, or inside, `root` after resolving links?
+///
+/// A filesystem root (drive root / `/`) is never accepted as a managed folder: it would
+/// match every path on the machine and defeat the containment check.
+fn path_within_managed_root(root: &Path, candidate: &Path) -> bool {
+    if root.as_os_str().is_empty() {
+        return false;
+    }
+    let resolved_root = resolve_for_comparison(root);
+    if resolved_root.parent().is_none() {
+        return false;
+    }
+    resolve_for_comparison(candidate).starts_with(&resolved_root)
+}
 
 /// Pre-create sparse placeholders for the torrents librqbit is about to restore.
 ///
@@ -3154,6 +4597,251 @@ fn backup_due(extras: &TorrentExtras, interval_hours: u32, finished: bool, now: 
     now.saturating_sub(extras.last_backup_at) >= refresh_ms
 }
 
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        let safe = matches!(
+            *byte,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~'
+        );
+        if safe {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+fn mime_for_name(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    match ext {
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "mov" => "video/quicktime",
+        "ts" => "video/mp2t",
+        "mp3" => "audio/mpeg",
+        "m4a" | "aac" => "audio/mp4",
+        "flac" => "audio/flac",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/opus",
+        "wav" => "audio/wav",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "srt" => "application/x-subrip",
+        "vtt" => "text/vtt",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn write_stream_error(
+    socket: &mut tokio::net::TcpStream,
+    status: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let body = message.as_bytes();
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    socket.write_all(head.as_bytes()).await?;
+    socket.write_all(body).await?;
+    Ok(())
+}
+
+async fn serve_stream_connection(
+    engine: TorrentEngine,
+    mut socket: tokio::net::TcpStream,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+
+    let mut head = [0u8; 8192];
+    let mut len = 0usize;
+    loop {
+        if len == head.len() {
+            break;
+        }
+        let read = socket.read(&mut head[len..]).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        len += read;
+        if head[..len].windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let request = String::from_utf8_lossy(&head[..len]).to_string();
+    let mut lines = request.split("\r\n");
+    let first = lines.next().unwrap_or("");
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let range_header = lines
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("range") {
+                Some(value.trim().to_string())
+            } else {
+                None
+            }
+        })
+        .next();
+
+    if method == "OPTIONS" {
+        socket
+            .write_all(
+                b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range, Content-Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        return Ok(());
+    }
+    if method != "GET" && method != "HEAD" {
+        write_stream_error(&mut socket, "405 Method Not Allowed", "method not allowed").await?;
+        return Ok(());
+    }
+
+    let path = target.split('?').next().unwrap_or("");
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if segments.len() < 3 || segments[0] != "stream" {
+        write_stream_error(&mut socket, "404 Not Found", "not a stream URL").await?;
+        return Ok(());
+    }
+    let info_hash = segments[1].to_ascii_lowercase();
+    let Ok(file_id) = segments[2].parse::<usize>() else {
+        write_stream_error(&mut socket, "404 Not Found", "invalid file id").await?;
+        return Ok(());
+    };
+    let file_name = segments.get(3).copied().unwrap_or("payload");
+
+    let session = match engine.session().await {
+        Ok(session) => session,
+        Err(err) => {
+            write_stream_error(&mut socket, "503 Service Unavailable", &err).await?;
+            return Ok(());
+        }
+    };
+    let Some((_, handle)) = TorrentEngine::find_handle(&session, &info_hash) else {
+        write_stream_error(&mut socket, "404 Not Found", "torrent is not in the queue").await?;
+        return Ok(());
+    };
+    if matches!(handle.stats().state, TorrentStatsState::Paused) {
+        write_stream_error(
+            &mut socket,
+            "409 Conflict",
+            "torrent is paused; start it to stream",
+        )
+        .await?;
+        return Ok(());
+    }
+    let Ok(idx) = TorrentIdOrHash::try_from(info_hash.as_str()) else {
+        write_stream_error(&mut socket, "404 Not Found", "invalid info hash").await?;
+        return Ok(());
+    };
+    let api = Api::new(session.clone(), None);
+    let mut stream = match api.api_stream(idx, file_id).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            write_stream_error(&mut socket, "503 Service Unavailable", &err.to_string()).await?;
+            return Ok(());
+        }
+    };
+    let total = stream.len();
+
+    let mut start = 0u64;
+    let mut end = total;
+    let mut status = "200 OK";
+    if let Some(range) = range_header.as_deref() {
+        if let Some(spec) = range.trim().strip_prefix("bytes=") {
+            let spec = spec.split(',').next().unwrap_or("").trim();
+            if let Some((from, to)) = spec.split_once('-') {
+                let parsed = if from.is_empty() {
+                    match (total, to.parse::<u64>().ok()) {
+                        (len, Some(suffix)) => {
+                            let suffix = suffix.min(len);
+                            Some((len - suffix, len))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    match from.parse::<u64>() {
+                        Ok(from) if from < total => {
+                            let to = to
+                                .parse::<u64>()
+                                .ok()
+                                .map(|value| value.saturating_add(1))
+                                .unwrap_or(total);
+                            Some((from, to.min(total).max(from + 1)))
+                        }
+                        Ok(from) if from == total && total == 0 => Some((0, 0)),
+                        Ok(from) if from >= total => Some((from, from)),
+                        _ => None,
+                    }
+                };
+                match parsed {
+                    Some((from, _to)) if total == 0 || from >= total => {
+                        let head = format!(
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                        );
+                        socket.write_all(head.as_bytes()).await?;
+                        return Ok(());
+                    }
+                    Some((from, to)) => {
+                        start = from;
+                        end = to;
+                        status = "206 Partial Content";
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    let length = end.saturating_sub(start);
+    let mut headers = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Length: {length}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n",
+        mime_for_name(file_name)
+    );
+    if status == "206 Partial Content" {
+        let last = if end > 0 { end - 1 } else { 0 };
+        headers.push_str(&format!("Content-Range: bytes {start}-{last}/{total}\r\n"));
+    }
+    headers.push_str("\r\n");
+    socket.write_all(headers.as_bytes()).await?;
+    if method == "HEAD" {
+        return Ok(());
+    }
+    if start > 0 {
+        stream
+            .seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(std::io::Error::other)?;
+    }
+    let mut remaining = length;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let read = match stream.read(&mut buf[..want]).await {
+            Ok(read) => read,
+            Err(err) => {
+                log::debug!("stream read for {info_hash} stopped: {err}");
+                break;
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        socket.write_all(&buf[..read]).await?;
+        remaining -= read as u64;
+    }
+    Ok(())
+}
+
 fn short_hash(info_hash: &str) -> &str {
     &info_hash[..info_hash.len().min(8)]
 }
@@ -3163,6 +4851,13 @@ fn to_bps(bytes_per_second: u64) -> Option<NonZeroU32> {
         return None;
     }
     NonZeroU32::new(bytes_per_second.min(u32::MAX as u64) as u32)
+}
+
+fn limits_config(download: u64, upload: u64) -> LimitsConfig {
+    LimitsConfig {
+        download_bps: to_bps(download),
+        upload_bps: to_bps(upload),
+    }
 }
 
 /// Apply the currently effective bandwidth caps (normal or turtle profile).
@@ -3395,8 +5090,20 @@ fn default_settings(state_dir: &Path) -> ClientSettings {
         seed_after_complete: true,
         listen_port: 6881,
         enable_sound_fx: true,
+        bg_video_enabled: true,
         theme: "cyber-obsidian".to_string(),
         resume_on_launch: true,
+        max_concurrent_downloads: 0,
+        seed_ratio_limit: 0.0,
+        seed_time_limit_minutes: 0,
+        dht_enabled: true,
+        trackers_enabled: true,
+        proxy_url: String::new(),
+        peer_limit: 0,
+        sequential_download: false,
+        minimize_to_tray: false,
+        notify_on_complete: true,
+        autostart_enabled: false,
     }
 }
 
@@ -3689,6 +5396,22 @@ fn build_item(
         file_count,
         primary_path,
         swarm_refreshing: swarm.in_flight,
+        category: extras.category.clone(),
+        tags: extras.tags.clone(),
+        sequential: extras.sequential,
+        queue_deferred: false,
+        ratio: if downloaded_bytes > 0 {
+            (stats.uploaded_bytes as f64 / downloaded_bytes as f64) as f32
+        } else {
+            0.0
+        },
+        seed_time_seconds: extras
+            .completed_at
+            .map(|at| ((now_ms() - at) / 1000).max(0))
+            .unwrap_or(0),
+        seed_limit_reached: extras.seed_limit_reached,
+        download_limit: extras.download_limit,
+        upload_limit: extras.upload_limit,
     }
 }
 
@@ -3838,15 +5561,24 @@ fn purge_item(report: &PurgeReport) -> TorrentItem {
         file_count: report.files_total,
         primary_path: None,
         swarm_refreshing: false,
+        category: String::new(),
+        tags: Vec::new(),
+        sequential: false,
+        queue_deferred: false,
+        ratio: 0.0,
+        seed_time_seconds: 0,
+        seed_limit_reached: false,
+        download_limit: 0,
+        upload_limit: 0,
     }
 }
 
 /// Coarse, fixed-size map of how much of the payload is verified.
 ///
-/// librqbit does not expose the real piece bitfield, and a torrent like a 133 GiB repack has
-/// ~34k pieces — one DOM node per piece is what used to lock up the details drawer. The UI
-/// only ever draws a small matrix, so it gets a constant number of buckets derived from the
-/// verified byte count.
+/// Used for rows that do not carry a live exact piece map: fetching and serializing exact
+/// bitfields for the entire library on every poll is too expensive, so those rows derive a
+/// fixed number of buckets from their verified byte count. The selected torrent replaces this
+/// with [`piece_map_from_haves`] whenever the engine can hand out its real bitfield.
 fn coarse_piece_map(downloaded_bytes: u64, total_bytes: u64) -> Vec<u8> {
     let fraction = if total_bytes == 0 {
         0.0
@@ -4512,6 +6244,12 @@ mod tests {
             files: Vec::new(),
             attempts: 1,
             resolving: true,
+            cancel: Arc::new(AtomicU8::new(PENDING_ACTIVE)),
+            category: String::new(),
+            tags: Vec::new(),
+            sequential: false,
+            download_limit: 0,
+            upload_limit: 0,
         };
 
         let item = queued.to_item(true);

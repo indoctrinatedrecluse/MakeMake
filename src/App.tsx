@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Header } from './components/Header';
-import { Sidebar, TorrentFilter } from './components/Sidebar';
+import { Sidebar, TorrentFilter, SavedFilter } from './components/Sidebar';
 import { TorrentList } from './components/TorrentList';
 import { TorrentDetailsDrawer, DetailTab } from './components/TorrentDetailsDrawer';
 import { FooterStatusBar } from './components/FooterStatusBar';
@@ -9,9 +9,11 @@ import { ConfirmModal } from './components/ConfirmModal';
 import { AddTorrentModal, AddConfirmOptions } from './components/AddTorrentModal';
 import { SettingsModal } from './components/SettingsModal';
 import { UpdateModal } from './components/UpdateModal';
+import { DiagnosticsModal } from './components/DiagnosticsModal';
+import { TorrentMetaModal, TorrentMetaUpdate } from './components/TorrentMetaModal';
 import { SplashScreen } from './components/SplashScreen';
 import { TauriBridge } from './api/tauriBridge';
-import { TorrentItem, ClientSettings, SystemStats, TorrentMetadataPreview, PurgeReport } from './types/torrent';
+import { TorrentItem, ClientSettings, SystemStats, TorrentMetadataPreview, PurgeReport, TorrentFileItem } from './types/torrent';
 import { cyberAudio } from './utils/cyberAudio';
 import { OperationMonitor, PendingOp } from './components/OperationMonitor';
 import { WorkKind } from './components/gizmos/WorkGlyph';
@@ -44,9 +46,47 @@ export const App: React.FC = () => {
     seedAfterComplete: true,
     listenPort: 6881,
     enableSoundFx: true,
+    bgVideoEnabled: true,
     theme: 'cyber-obsidian',
     resumeOnLaunch: true,
+    maxConcurrentDownloads: 0,
+    seedRatioLimit: 0,
+    seedTimeLimitMinutes: 0,
+    dhtEnabled: true,
+    trackersEnabled: true,
+    proxyUrl: '',
+    peerLimit: 0,
+    sequentialDownload: false,
+    minimizeToTray: false,
+    notifyOnComplete: true,
+    autostartEnabled: false,
   });
+
+  // Keep the latest settings reachable from callbacks created before a re-render.
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [savedFilters, setSavedFilters] = useState<SavedFilter[]>(() => {
+    try {
+      const raw = window.localStorage.getItem('makemake.savedFilters.v1');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as SavedFilter[];
+      return Array.isArray(parsed)
+        ? parsed.filter(
+            (item) =>
+              item &&
+              typeof item.id === 'string' &&
+              typeof item.label === 'string' &&
+              typeof item.filter === 'string',
+          )
+        : [];
+    } catch {
+      return [];
+    }
+  });
+  const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState(false);
+  const [metaTorrent, setMetaTorrent] = useState<TorrentItem | null>(null);
 
   const [stats, setStats] = useState<SystemStats>({
     globalDownloadSpeed: 0,
@@ -58,6 +98,8 @@ export const App: React.FC = () => {
     pausedTorrents: 0,
     completedTorrents: 0,
     totalDownloadedAllTime: 0,
+    totalUploadedAllTime: 0,
+    globalRatio: 0,
     restoredTorrents: 0,
     resumedTorrents: 0,
     checkpointAt: 0,
@@ -66,7 +108,7 @@ export const App: React.FC = () => {
   // Modal States
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [initialAddPayload, setInitialAddPayload] = useState<{
-    type: 'magnet' | 'file';
+    type: 'magnet' | 'file' | 'path';
     data: string;
     name?: string;
   } | null>(null);
@@ -220,6 +262,8 @@ export const App: React.FC = () => {
   const selectedIdRef = useRef<string | null>(null);
   // Is anything actually moving? Drives the adaptive poll interval.
   const busyRef = useRef(false);
+  // Last known completion state per torrent, so a transition to 100% fires one notification.
+  const completedRef = useRef<Map<string, boolean>>(new Map());
 
   // Purge reports: toast each wipe exactly once, when it reports `done`.
   const announcedPurgesRef = useRef<Set<string>>(new Set());
@@ -246,11 +290,17 @@ export const App: React.FC = () => {
     [showToast],
   );
 
+  const refreshSeqRef = useRef(0);
+
   const refreshData = useCallback(async () => {
+    // Polls and post-action refreshes can overlap; only the newest response may write state,
+    // otherwise a slow poll would overwrite a fresher answer (e.g. a just-added torrent).
+    const requestSeq = ++refreshSeqRef.current;
     try {
       // The drawer's torrent is the only one whose file manifest is needed; the engine sends
       // it for that row alone (see `get_torrent_files`).
       const snapshot = await TauriBridge.getSnapshot(selectedIdRef.current);
+      if (requestSeq !== refreshSeqRef.current) return;
       setTorrents(snapshot.torrents);
       setStats(snapshot.stats);
       reportPurges(snapshot.purges);
@@ -260,6 +310,27 @@ export const App: React.FC = () => {
         for (const torrent of snapshot.torrents) names.set(torrent.id, torrent.name);
         namesRef.current = names;
       }
+
+      // Fire a desktop notification exactly once when a torrent crosses into 100 %.
+      const previousCompletion = completedRef.current;
+      const nextCompletion = new Map<string, boolean>();
+      for (const torrent of snapshot.torrents) {
+        const done = torrent.progress >= 100 || torrent.status === 'Seeding';
+        const wasDone = previousCompletion.get(torrent.id);
+        if (wasDone === false && done && torrent.completedAt) {
+          if (settingsRef.current.notifyOnComplete) {
+            void TauriBridge.notifyDesktop(
+              'MakeMake // Monolith Complete',
+              `${torrent.name} finished downloading`,
+            ).catch(() => {
+              /* notifications can be disabled at the OS level */
+            });
+          }
+          cyberAudio.playEngage();
+        }
+        nextCompletion.set(torrent.id, done);
+      }
+      completedRef.current = nextCompletion;
 
       busyRef.current = snapshot.torrents.some(
         (t) =>
@@ -291,6 +362,7 @@ export const App: React.FC = () => {
         );
       }
     } catch (e) {
+      if (requestSeq !== refreshSeqRef.current) return;
       console.warn('Error refreshing MakeMake state', e);
     }
   }, [reportPurges, showToast]);
@@ -324,6 +396,7 @@ export const App: React.FC = () => {
         if (cancelled) return;
         setSettings(s);
         setSoundEnabled(s.enableSoundFx);
+        setBgVideoEnabled(s.bgVideoEnabled);
         cyberAudio.enabled = s.enableSoundFx;
       })
       .catch(console.warn);
@@ -397,11 +470,91 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  // Persist saved filters / views.
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('makemake.savedFilters.v1', JSON.stringify(savedFilters));
+    } catch {
+      /* storage may be unavailable or full — the session still works */
+    }
+  }, [savedFilters]);
+
+  // OS handoff: .torrent files / magnet links from the command line, file association or a
+  // second instance (which forwards them through the backend's handoff file).
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+
+    const handleArgs = (args: string[]) => {
+      if (cancelled) return;
+      const trimmed = args.map((arg) => arg.trim()).filter(Boolean);
+      const magnet = trimmed.find((arg) => arg.startsWith('magnet:?'));
+      const torrentPath = trimmed.find((arg) => arg.toLowerCase().endsWith('.torrent'));
+      if (magnet) {
+        setInitialAddPayload({ type: 'magnet', data: magnet });
+        setIsAddModalOpen(true);
+        cyberAudio.playEngage();
+      } else if (torrentPath) {
+        setInitialAddPayload({ type: 'path', data: torrentPath });
+        setIsAddModalOpen(true);
+        cyberAudio.playEngage();
+      }
+    };
+
+    TauriBridge.takeOpenArgs()
+      .then(handleArgs)
+      .catch(() => {
+        /* no open args */
+      });
+    TauriBridge.listenOpenExternal(handleArgs)
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {
+        /* event transport unavailable */
+      });
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
   // Keyboard Shortcuts (Space to play/pause, I to toggle drawer)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.repeat || e.defaultPrevented) return;
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) {
+          return;
+        }
+        // A focused control owns its keys: Space activates a button, not the selected torrent.
+        if (target.closest('button, a, [role="button"], [role="menuitem"], [role="dialog"], [role="alertdialog"]')) {
+          return;
+        }
+      }
+      // Shortcuts never fire underneath an open modal or context menu.
+      if (
+        isAddModalOpen ||
+        isSettingsOpen ||
+        isUpdateModalOpen ||
+        isDiagnosticsOpen ||
+        metaTorrent !== null ||
+        confirmModal.isOpen ||
+        contextMenu
+      ) {
+        return;
+      }
 
+      if (e.key === 'Escape' && isDrawerOpen) {
+        e.preventDefault();
+        setIsDrawerOpen(false);
+        cyberAudio.playClick();
+        return;
+      }
       if (e.key === ' ' && selectedTorrent) {
         e.preventDefault();
         cyberAudio.playClick();
@@ -410,7 +563,7 @@ export const App: React.FC = () => {
         } else {
           handlePause(selectedTorrent.id);
         }
-      } else if ((e.key === 'i' || e.key === 'I') && !e.ctrlKey) {
+      } else if ((e.key === 'i' || e.key === 'I') && !e.ctrlKey && !e.metaKey && !e.altKey) {
         setIsDrawerOpen((prev) => !prev);
         cyberAudio.playClick();
       } else if (
@@ -438,7 +591,17 @@ export const App: React.FC = () => {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedTorrent, isAddModalOpen, isSettingsOpen]);
+  }, [
+    selectedTorrent,
+    isDrawerOpen,
+    isAddModalOpen,
+    isSettingsOpen,
+    isUpdateModalOpen,
+    isDiagnosticsOpen,
+    metaTorrent,
+    confirmModal.isOpen,
+    contextMenu,
+  ]);
 
   // Operation Handlers
   //
@@ -619,11 +782,236 @@ export const App: React.FC = () => {
     refreshData();
   };
 
+  const handleEditMeta = (torrent: TorrentItem) => {
+    cyberAudio.playClick();
+    setMetaTorrent(torrent);
+  };
+
+  const handleSaveMeta = async (torrent: TorrentItem, update: TorrentMetaUpdate) => {
+    cyberAudio.playClick();
+    try {
+      const updated = await runOp(`Applying parameters to ${torrent.name}`, 'transmit', () =>
+        TauriBridge.updateTorrentMeta(torrent.id, {
+          category: update.category,
+          tags: update.tags,
+          sequential: update.sequential,
+          downloadLimit: update.downloadLimit,
+          uploadLimit: update.uploadLimit,
+        }),
+      );
+      applyItem(updated);
+
+      const beforeTrackers = (torrent.trackers ?? []).join('\n');
+      const afterTrackers = update.trackers.join('\n');
+      if (beforeTrackers !== afterTrackers) {
+        const withTrackers = await runOp(`Updating trackers for ${torrent.name}`, 'transmit', () =>
+          TauriBridge.setCustomTrackers(torrent.id, update.trackers),
+        );
+        applyItem(withTrackers);
+      }
+
+      setMetaTorrent(null);
+      showToast(`Parameters applied to ${torrent.name}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'danger');
+    }
+    refreshData();
+  };
+
+  const handleSetSequential = async (torrent: TorrentItem, enabled: boolean) => {
+    cyberAudio.playClick();
+    try {
+      const updated = await runOp(
+        `${enabled ? 'Enabling' : 'Disabling'} sequential order for ${torrent.name}`,
+        'transmit',
+        () => TauriBridge.updateTorrentMeta(torrent.id, { sequential: enabled }),
+      );
+      applyItem(updated);
+      showToast(`Sequential order ${enabled ? 'enabled' : 'disabled'} for ${torrent.name}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'danger');
+    }
+    refreshData();
+  };
+
+  const handleForceReannounce = async (torrent: TorrentItem) => {
+    cyberAudio.playClick();
+    try {
+      await runOp(`Re-announcing ${torrent.name} to trackers`, 'scrape', () =>
+        TauriBridge.forceReannounce(torrent.id),
+      );
+      showToast(`Force re-announce sent for ${torrent.name}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'danger');
+    }
+    refreshData();
+  };
+
+  const handleStreamFile = async (torrent: TorrentItem, file: TorrentFileItem) => {
+    cyberAudio.playClick();
+    try {
+      const url = await runOp(`Preparing stream for ${file.path || file.name}`, 'transmit', () =>
+        TauriBridge.streamFile(torrent.id, file.index),
+      );
+      await TauriBridge.openStreamUrl(url);
+      showToast(`Streaming ${file.path || file.name} through the local loopback bridge`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'danger');
+    }
+  };
+
+  const handleBatchStart = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    try {
+      await runOp(`Starting ${ids.length} swarm(s)`, 'transmit', () => TauriBridge.batchStart(ids));
+      showToast(`Start sent for ${ids.length} swarm(s)`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'danger');
+    }
+    refreshData();
+  };
+
+  const handleBatchPause = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    try {
+      await runOp(`Pausing ${ids.length} swarm(s)`, 'transmit', () => TauriBridge.batchPause(ids));
+      showToast(`Pause sent for ${ids.length} swarm(s)`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'danger');
+    }
+    refreshData();
+  };
+
+  const handleBatchSetPriority = async (ids: string[], priority: TorrentItem['priority']) => {
+    if (ids.length === 0) return;
+    try {
+      await runOp(`Setting ${priority} priority for ${ids.length} swarm(s)`, 'transmit', () =>
+        TauriBridge.batchSetPriority(ids, priority),
+      );
+      showToast(`Priority set to ${priority} for ${ids.length} swarm(s)`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'danger');
+    }
+    refreshData();
+  };
+
+  const handleBatchSetCategory = async (ids: string[], category: string) => {
+    if (ids.length === 0) return;
+    try {
+      await runOp(`Updating category for ${ids.length} swarm(s)`, 'transmit', () =>
+        TauriBridge.batchSetCategory(ids, category),
+      );
+      showToast(
+        category
+          ? `Category "${category}" applied to ${ids.length} swarm(s)`
+          : `Category cleared for ${ids.length} swarm(s)`,
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'danger');
+    }
+    refreshData();
+  };
+
+  const handleBatchAddTags = async (ids: string[], tags: string[]) => {
+    if (ids.length === 0 || tags.length === 0) return;
+    try {
+      await runOp(`Tagging ${ids.length} swarm(s)`, 'transmit', () =>
+        TauriBridge.batchAddTags(ids, tags),
+      );
+      showToast(`Added tag(s) ${tags.map((t) => `#${t}`).join(', ')} to ${ids.length} swarm(s)`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'danger');
+    }
+    refreshData();
+  };
+
+  const handleBatchRemove = (ids: string[]) => {
+    if (ids.length === 0) return;
+    cyberAudio.playHazard();
+    setConfirmModal({
+      isOpen: true,
+      title: 'DEREGISTER SELECTED SWARMS',
+      message: `Remove ${ids.length} torrent(s) from the active client registry? Downloaded local payload files on disk will NOT be erased.`,
+      targetName: `${ids.length} selected swarm${ids.length === 1 ? '' : 's'}`,
+      isDestructive: false,
+      confirmLabel: 'REMOVE FROM REGISTRY',
+      action: async () => {
+        cyberAudio.playClick();
+        setConfirmModal((prev) => ({ ...prev, isOpen: false }));
+        try {
+          await runOp(`Removing ${ids.length} swarm(s)`, 'transmit', () =>
+            TauriBridge.batchDelete(ids, false),
+          );
+          showToast(`Removed ${ids.length} torrent(s) from the registry — files kept on disk`);
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), 'danger');
+        }
+        refreshData();
+      },
+    });
+  };
+
+  const handleBatchDeleteFiles = (ids: string[]) => {
+    if (ids.length === 0) return;
+    cyberAudio.playHazard();
+    setConfirmModal({
+      isOpen: true,
+      title: 'PURGE SELECTED SWARMS & DESTROY DISK FILES',
+      message: `CRITICAL WARNING: This will permanently eradicate ${ids.length} torrent(s) from the client AND delete all of their downloaded files from your physical disk. This action is irreversible!`,
+      targetName: `${ids.length} selected swarm${ids.length === 1 ? '' : 's'}`,
+      isDestructive: true,
+      confirmLabel: 'PURGE & DELETE ALL FILES',
+      action: async () => {
+        cyberAudio.playHazard();
+        setConfirmModal((prev) => ({ ...prev, isOpen: false }));
+        try {
+          await runOp(`Purging ${ids.length} swarm(s)`, 'purge', () =>
+            TauriBridge.batchDelete(ids, true),
+          );
+          showToast(`Purging ${ids.length} torrent(s) — erasing payload files from disk…`);
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), 'danger');
+        }
+        refreshData();
+      },
+    });
+  };
+
+  const handleSaveFilter = (label: string) => {
+    const trimmed = label.trim();
+    if (!trimmed) return;
+    cyberAudio.playClick();
+    setSavedFilters((prev) => [
+      ...prev.filter((item) => item.label !== trimmed),
+      {
+        id: `filter-${Date.now()}`,
+        label: trimmed,
+        filter,
+        search: searchQuery,
+      },
+    ]);
+    showToast(`Saved view "${trimmed}"`);
+  };
+
+  const handleSelectSavedFilter = (saved: SavedFilter) => {
+    cyberAudio.playClick();
+    setFilter(saved.filter);
+    setSearchQuery(saved.search);
+  };
+
+  const handleDeleteSavedFilter = (id: string) => {
+    cyberAudio.playClick();
+    setSavedFilters((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  // Handlers built before a re-render must still send the *current* settings to the engine.
+  // (`settingsRef` is declared above, next to the settings state.)
+
   const handleToggleTurtle = async () => {
     cyberAudio.playClick();
     try {
       const updated = await runOp('Applying bandwidth profile', 'transmit', () =>
-        TauriBridge.setTurtleMode(!settings.turtleModeEnabled),
+        TauriBridge.setTurtleMode(!settingsRef.current.turtleModeEnabled),
       );
       setSettings(updated);
       showToast(updated.turtleModeEnabled ? 'Turtle throttle engaged' : 'Full-speed throttle engaged');
@@ -739,9 +1127,27 @@ export const App: React.FC = () => {
       );
       setSettings(updated);
       setSoundEnabled(updated.enableSoundFx);
+      setBgVideoEnabled(updated.bgVideoEnabled);
       cyberAudio.enabled = updated.enableSoundFx;
       showToast('Vault configuration committed');
     } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'danger');
+    }
+  };
+
+  const handleToggleBgVideo = async () => {
+    cyberAudio.playClick();
+    const next = !bgVideoEnabled;
+    setBgVideoEnabled(next);
+    try {
+      const updated = await TauriBridge.updateSettings({
+        ...settingsRef.current,
+        bgVideoEnabled: next,
+      });
+      setSettings(updated);
+      setBgVideoEnabled(updated.bgVideoEnabled);
+    } catch (err) {
+      setBgVideoEnabled(!next);
       showToast(err instanceof Error ? err.message : String(err), 'danger');
     }
   };
@@ -752,8 +1158,14 @@ export const App: React.FC = () => {
     cyberAudio.enabled = next;
     if (next) cyberAudio.playClick();
     try {
-      const updated = await TauriBridge.updateSettings({ ...settings, enableSoundFx: next });
+      // Spread the *latest* settings, not the ones captured when this callback was created.
+      const updated = await TauriBridge.updateSettings({
+        ...settingsRef.current,
+        enableSoundFx: next,
+      });
       setSettings(updated);
+      setSoundEnabled(updated.enableSoundFx);
+      cyberAudio.enabled = updated.enableSoundFx;
     } catch (err) {
       setSoundEnabled(!next);
       cyberAudio.enabled = !next;
@@ -823,6 +1235,10 @@ export const App: React.FC = () => {
         onPauseAll={handlePauseAll}
         onResumeAll={handleResumeAll}
         torrentCount={torrents.length}
+        onOpenDiagnostics={() => {
+          cyberAudio.playClick();
+          setIsDiagnosticsOpen(true);
+        }}
       />
 
       {/* Main Client Body: Sidebar + Torrent Deck + Details Drawer */}
@@ -838,6 +1254,11 @@ export const App: React.FC = () => {
           activePeers={stats.totalActivePeers}
           torrents={torrents}
           stats={stats}
+          savedFilters={savedFilters}
+          currentSearch={searchQuery}
+          onSaveFilter={handleSaveFilter}
+          onSelectSavedFilter={handleSelectSavedFilter}
+          onDeleteSavedFilter={handleDeleteSavedFilter}
         />
 
         <div className="min-w-0 flex-1 flex flex-col overflow-hidden">
@@ -845,6 +1266,8 @@ export const App: React.FC = () => {
           <TorrentList
             torrents={torrents}
             filter={filter}
+            searchQuery={searchQuery}
+            onSearchChange={setSearchQuery}
             viewMode={viewMode}
             selectedTorrent={selectedTorrent}
             onSelectTorrent={(t) => {
@@ -865,6 +1288,13 @@ export const App: React.FC = () => {
               setInitialAddPayload(null);
               setIsAddModalOpen(true);
             }}
+            onBatchStart={handleBatchStart}
+            onBatchPause={handleBatchPause}
+            onBatchSetPriority={handleBatchSetPriority}
+            onBatchSetCategory={handleBatchSetCategory}
+            onBatchAddTags={handleBatchAddTags}
+            onBatchRemove={handleBatchRemove}
+            onBatchDeleteFiles={handleBatchDeleteFiles}
           />
 
           {/* VueTorrent-Inspired Ahu Inspector Details Drawer */}
@@ -879,6 +1309,9 @@ export const App: React.FC = () => {
               onRevealPath={handleRevealPath}
               onOpenPath={handleOpenPath}
               onApplyFileSelection={handleApplyFileSelection}
+              onStreamFile={handleStreamFile}
+              onEditMeta={handleEditMeta}
+              onReannounce={handleForceReannounce}
             />
           )}
         </div>
@@ -890,10 +1323,7 @@ export const App: React.FC = () => {
         soundEnabled={soundEnabled}
         onToggleSound={handleToggleSound}
         bgVideoEnabled={bgVideoEnabled}
-        onToggleBgVideo={() => {
-          cyberAudio.playClick();
-          setBgVideoEnabled((prev) => !prev);
-        }}
+        onToggleBgVideo={handleToggleBgVideo}
         isDrawerOpen={isDrawerOpen}
         onToggleDrawer={() => {
           cyberAudio.playClick();
@@ -930,6 +1360,10 @@ export const App: React.FC = () => {
           onEditFiles={handleEditFiles}
           onRemovePrompt={handleRemovePrompt}
           onDeleteFilesPrompt={handleDeleteFilesPrompt}
+          onEditMeta={handleEditMeta}
+          onSetSequential={handleSetSequential}
+          onReannounce={handleForceReannounce}
+          onOpenStream={handleEditFiles}
         />
       )}
 
@@ -973,6 +1407,22 @@ export const App: React.FC = () => {
         contentLength={updateProgress.total}
         onClose={() => setIsUpdateModalOpen(false)}
         onInstall={() => void installUpdate()}
+      />
+
+      {/* Diagnostics Console & Log Export */}
+      <DiagnosticsModal
+        isOpen={isDiagnosticsOpen}
+        onClose={() => setIsDiagnosticsOpen(false)}
+        onNotify={showToast}
+      />
+
+      {/* Per-torrent Parameters (category, tags, caps, sequential, trackers) */}
+      <TorrentMetaModal
+        isOpen={metaTorrent !== null}
+        torrent={metaTorrent}
+        onClose={() => setMetaTorrent(null)}
+        onSave={handleSaveMeta}
+        onForceReannounce={handleForceReannounce}
       />
 
       {/* Commands in flight: a live readout so a slow engine call never reads as a freeze */}

@@ -6,6 +6,69 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [v0.3.0] — 2026-12-27
+
+Minor feature release: queue and seeding automation, desktop integration, sequential streaming,
+batch management, network controls with diagnostics, and a batch of quality-of-life additions.
+
+### Added
+- **Queue & seeding automation.**
+  - Global max-concurrent-downloads limit; extra active swarms are parked (`QUEUED`) and resumed
+    automatically as slots free up, while respecting priority tiers.
+  - Per-torrent speed caps (download/upload) editable from the new torrent parameters dialog and
+    applied live by re-arming the swarm with the same resume data.
+  - Global stop-seeding ratio and time limits. Finished swarms pause automatically once a threshold
+    is reached and show a `SEED LIMIT` badge; manually starting a swarm resets its seed clock.
+  - Optional sequential download mode for new torrents.
+- **Desktop integration.**
+  - System tray icon with Show, Pause All, Resume All and Quit actions; optional minimize-to-tray on
+    window close.
+  - Native completion notifications (toggleable in settings).
+  - “Start MakeMake when signing in” option (Windows Run key, kept in sync on uninstall).
+  - Single-instance guard with argument handoff: launching a magnet/.torrent while MakeMake is
+    running forwards it to the existing window.
+  - `.torrent` file association and conditional `magnet:` protocol registration on install; the
+    uninstaller removes them only when they still point at this installation, and purges the Run
+    entry and WebView2 app data.
+- **Sequential streaming.**
+  - Local loopback HTTP bridge (`127.0.0.1`, HTTP Range / HEAD / suffix ranges, CORS) backed by
+    librqbit's streaming reader so media files can be played while still downloading, opened from
+    the Files tab or handed to the default player/browser.
+  - Per-torrent sequential order toggle and background prefetch task (cancelled on pause/disable).
+- **Batch management.**
+  - Multi-select rows via checkboxes, Ctrl/⌘-click or Select All; a batch action bar supports
+    start, pause, priority, category, add-tag, remove-only and purge-with-files.
+  - Persistent per-torrent categories and tags, dynamic category/tag filters in the sidebar,
+    editable parameters modal, and saved filter queries persisted in local storage.
+- **Network controls & diagnostics.**
+  - DHT participation, tracker communication, SOCKS5 proxy URL and per-torrent peer cap settings
+    (saved now, applied on next launch since they are bound into the librqbit session).
+  - Custom tracker editing (udp/http/https/ws/wss, deduplicated) and Force Re-Announce for live
+    swarms; tracker list is persisted with the torrent.
+  - In-app diagnostics console showing the newest engine log tail, plus JSON diagnostics bundle
+    export (settings, queue snapshot, environment, log tail).
+- **Quality of life.**
+  - Copy magnet link, search by info hash / tracker / category / tag / download directory.
+  - Global upload total and global ratio in the footer status bar; per-torrent ratio and seed time
+    in rows and the details drawer.
+  - Recently Completed view covering the last seven days.
+  - Per-torrent parameter dialog (category, tags, caps, sequential, trackers).
+
+### Changed
+- Tauri dependencies now include the tray-icon feature and the notification plugin.
+- Settings dialog reorganized with queue/seeding, desktop integration and network control panels;
+  invalid/empty numeric fields are clamped on save.
+- The details drawer Overview and Trackers tabs expose edit/re-announce shortcuts and richer
+  seeding telemetry.
+- Version bumped to 0.3.0 across package metadata, Cargo manifests and the README; the signed
+  updater feed continues to publish from the latest GitHub release.
+
+### Notes
+- PEX and transport encryption toggles are not exposed by librqbit 9.0.1 and are therefore not
+  faked in the UI.
+- DHT/tracker/proxy/peer-limit and listen-port changes take effect on the next launch; throttles,
+  queue limits, seed limits, per-torrent caps and trackers apply to the live session.
+
 ## [v0.2.0] — 2026-11-21
 
 Minor release focused on making the live swarm view more truthful, reducing needless UI work,
@@ -477,7 +540,8 @@ Rust) running a real `librqbit` session — no mocks, no fabricated telemetry.
 - Moving already-downloaded data to a new folder is not implemented yet (re-add with a new target
   folder to re-check in place).
 
-[Unreleased]: https://github.com/indoctrinatedrecluse/MakeMake/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/indoctrinatedrecluse/MakeMake/compare/v0.3.0...HEAD
+[v0.3.0]: https://github.com/indoctrinatedrecluse/MakeMake/compare/v0.2.0...v0.3.0
 [v0.2.0]: https://github.com/indoctrinatedrecluse/MakeMake/compare/v0.1.7...v0.2.0
 [v0.1.7]: https://github.com/indoctrinatedrecluse/MakeMake/compare/v0.1.6...v0.1.7
 [v0.1.6]: https://github.com/indoctrinatedrecluse/MakeMake/releases/tag/v0.1.6

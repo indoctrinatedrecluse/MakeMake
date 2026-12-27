@@ -56,8 +56,20 @@ const DEFAULT_SETTINGS: ClientSettings = {
   seedAfterComplete: true,
   listenPort: 6881,
   enableSoundFx: true,
+  bgVideoEnabled: true,
   theme: 'cyber-obsidian',
   resumeOnLaunch: true,
+  maxConcurrentDownloads: 0,
+  seedRatioLimit: 0,
+  seedTimeLimitMinutes: 0,
+  dhtEnabled: true,
+  trackersEnabled: true,
+  proxyUrl: '',
+  peerLimit: 0,
+  sequentialDownload: false,
+  minimizeToTray: false,
+  notifyOnComplete: true,
+  autostartEnabled: false,
 };
 
 class DevStore {
@@ -133,6 +145,39 @@ class DevStore {
     );
   }
 
+  public updateMeta(
+    id: string,
+    meta: {
+      category?: string;
+      tags?: string[];
+      sequential?: boolean;
+      downloadLimit?: number;
+      uploadLimit?: number;
+    },
+  ): TorrentItem {
+    const existing = this.torrents.find((t) => t.id === id);
+    if (!existing) throw new Error(`Torrent ${id} is not in the queue`);
+    const updated: TorrentItem = {
+      ...existing,
+      category: meta.category !== undefined ? meta.category.trim() : existing.category,
+      tags: meta.tags !== undefined ? meta.tags : existing.tags,
+      sequential: meta.sequential !== undefined ? meta.sequential : existing.sequential,
+      downloadLimit:
+        meta.downloadLimit !== undefined ? meta.downloadLimit : existing.downloadLimit,
+      uploadLimit: meta.uploadLimit !== undefined ? meta.uploadLimit : existing.uploadLimit,
+    };
+    this.torrents = this.torrents.map((t) => (t.id === id ? updated : t));
+    return updated;
+  }
+
+  public setTrackers(id: string, trackers: string[]): TorrentItem {
+    const existing = this.torrents.find((t) => t.id === id);
+    if (!existing) throw new Error(`Torrent ${id} is not in the queue`);
+    const updated = { ...existing, trackers };
+    this.torrents = this.torrents.map((t) => (t.id === id ? updated : t));
+    return updated;
+  }
+
   public getPeers(_id: string): PeerDetail[] {
     // The browser preview has no BitTorrent engine, so it honestly reports none.
     return [];
@@ -192,6 +237,15 @@ class DevStore {
           ? `${targetDir}/${preview.files[0].path || preview.files[0].name}`
           : undefined,
       swarmRefreshing: false,
+      category: '',
+      tags: [],
+      sequential: this.settings.sequentialDownload,
+      queueDeferred: false,
+      ratio: 0,
+      seedTimeSeconds: 0,
+      seedLimitReached: false,
+      downloadLimit: 0,
+      uploadLimit: 0,
     };
     this.torrents = [item, ...this.torrents.filter((t) => t.id !== item.id)];
     return item;
@@ -252,6 +306,8 @@ class DevStore {
       pausedTorrents,
       completedTorrents,
       totalDownloadedAllTime,
+      totalUploadedAllTime: 0,
+      globalRatio: 0,
       restoredTorrents: 0,
       resumedTorrents: 0,
       checkpointAt: Date.now(),
@@ -548,6 +604,184 @@ export const TauriBridge = {
     }
     // Browser fallback for the vite dev preview only.
     return window.prompt('Enter Directory Path:', defaultPath || 'C:/MakeMake/Downloads') || null;
+  },
+
+  async updateTorrentMeta(
+    id: string,
+    meta: {
+      category?: string;
+      tags?: string[];
+      sequential?: boolean;
+      downloadLimit?: number;
+      uploadLimit?: number;
+    },
+  ): Promise<TorrentItem> {
+    if (isTauriEnv()) {
+      return invokeTauri<TorrentItem>('update_torrent_meta', {
+        id,
+        category: meta.category ?? null,
+        tags: meta.tags ?? null,
+        sequential: meta.sequential ?? null,
+        downloadLimit: meta.downloadLimit ?? null,
+        uploadLimit: meta.uploadLimit ?? null,
+      });
+    }
+    return devStore.updateMeta(id, meta);
+  },
+
+  async setCustomTrackers(id: string, trackers: string[]): Promise<TorrentItem> {
+    if (isTauriEnv()) {
+      return invokeTauri<TorrentItem>('set_custom_trackers', { id, trackers });
+    }
+    return devStore.setTrackers(id, trackers);
+  },
+
+  async forceReannounce(id: string): Promise<void> {
+    if (isTauriEnv()) {
+      await invokeTauri<void>('force_reannounce', { id });
+      return;
+    }
+    const torrent = devStore.getTorrents().find((t) => t.id === id);
+    if (!torrent) throw new Error('Torrent is not in the queue');
+  },
+
+  async streamFile(id: string, fileId: number): Promise<string> {
+    if (isTauriEnv()) {
+      return invokeTauri<string>('stream_file', { id, fileId });
+    }
+    throw new Error('Payload streaming is available in the MakeMake desktop app only');
+  },
+
+  async openStreamUrl(url: string): Promise<void> {
+    if (isTauriEnv()) {
+      await invokeTauri<void>('open_stream_url', { url });
+      return;
+    }
+    window.open(url, '_blank', 'noopener,noreferrer');
+  },
+
+  async batchStart(ids: string[]): Promise<void> {
+    if (isTauriEnv()) {
+      await invokeTauri<void>('batch_start', { ids });
+      return;
+    }
+    for (const id of ids) devStore.startTorrent(id);
+  },
+
+  async batchPause(ids: string[]): Promise<void> {
+    if (isTauriEnv()) {
+      await invokeTauri<void>('batch_pause', { ids });
+      return;
+    }
+    for (const id of ids) devStore.pauseTorrent(id);
+  },
+
+  async batchDelete(ids: string[], deleteFiles: boolean): Promise<void> {
+    if (isTauriEnv()) {
+      await invokeTauri<void>('batch_delete', { ids, deleteFiles });
+      return;
+    }
+    if (deleteFiles) {
+      throw new Error('Deleting payload files is available in the MakeMake desktop app only');
+    }
+    for (const id of ids) devStore.deleteTorrent(id, false);
+  },
+
+  async batchSetPriority(ids: string[], priority: TorrentItem['priority']): Promise<void> {
+    if (isTauriEnv()) {
+      await invokeTauri<void>('batch_set_priority', { ids, priority });
+      return;
+    }
+    for (const id of ids) devStore.setPriority(id, priority);
+  },
+
+  async batchSetCategory(ids: string[], category: string): Promise<void> {
+    if (isTauriEnv()) {
+      await invokeTauri<void>('batch_set_category', { ids, category });
+      return;
+    }
+    for (const id of ids) devStore.updateMeta(id, { category });
+  },
+
+  async batchAddTags(ids: string[], tags: string[]): Promise<void> {
+    if (isTauriEnv()) {
+      await invokeTauri<void>('batch_add_tags', { ids, tags });
+      return;
+    }
+    for (const id of ids) {
+      const current = devStore.getTorrents().find((t) => t.id === id)?.tags ?? [];
+      const merged = [...current];
+      for (const tag of tags) {
+        if (tag && !merged.includes(tag)) merged.push(tag);
+      }
+      devStore.updateMeta(id, { tags: merged });
+    }
+  },
+
+  async notifyDesktop(title: string, body: string): Promise<void> {
+    if (isTauriEnv()) {
+      await invokeTauri<void>('notify_desktop', { title, body });
+      return;
+    }
+    void title;
+    void body;
+  },
+
+  async syncAutostart(enabled: boolean): Promise<void> {
+    if (isTauriEnv()) {
+      await invokeTauri<void>('sync_autostart', { enabled });
+    }
+  },
+
+  async parseTorrentFilePath(path: string): Promise<TorrentMetadataPreview> {
+    if (isTauriEnv()) {
+      return invokeTauri<TorrentMetadataPreview>('parse_torrent_file_path', { path });
+    }
+    throw new Error('Opening .torrent files from the OS is available in the desktop app only');
+  },
+
+  async takeOpenArgs(): Promise<string[]> {
+    if (isTauriEnv()) {
+      return invokeTauri<string[]>('take_open_args');
+    }
+    return [];
+  },
+
+  async listenOpenExternal(handler: (args: string[]) => void): Promise<() => void> {
+    if (!isTauriEnv()) return () => {};
+    const { listen } = await import('@tauri-apps/api/event');
+    const unlisten = await listen<string[]>('open-external', (event) => {
+      handler(event.payload ?? []);
+    });
+    return unlisten;
+  },
+
+  async readLogs(tailLines?: number): Promise<string> {
+    if (isTauriEnv()) {
+      return invokeTauri<string>('read_logs', { tailLines: tailLines ?? null });
+    }
+    return 'Logs are available in the MakeMake desktop app only.';
+  },
+
+  async exportDiagnostics(path: string): Promise<string> {
+    if (isTauriEnv()) {
+      return invokeTauri<string>('export_diagnostics', { path });
+    }
+    void path;
+    throw new Error('Diagnostics export is available in the MakeMake desktop app only');
+  },
+
+  async chooseSaveDiagnosticsPath(defaultFileName: string): Promise<string | null> {
+    if (isTauriEnv()) {
+      const { save } = await import('@tauri-apps/plugin-dialog');
+      const selected = await save({
+        title: 'Save Diagnostics Bundle',
+        defaultPath: defaultFileName,
+        filters: [{ name: 'JSON Diagnostics', extensions: ['json'] }],
+      });
+      return selected ?? null;
+    }
+    return window.prompt('Save diagnostics to:', defaultFileName) || null;
   },
 
   async chooseSaveTorrentPath(defaultFileName: string): Promise<string | null> {

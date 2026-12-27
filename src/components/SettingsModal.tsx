@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { useModalA11y } from '../hooks/useModalA11y';
 import {
   Settings,
   FolderOpen,
@@ -10,6 +11,11 @@ import {
   Volume2,
   VolumeX,
   Sliders,
+  ListOrdered,
+  Timer,
+  Network,
+  Monitor,
+  Bell,
 } from 'lucide-react';
 import { ClientSettings } from '../types/torrent';
 import { TauriBridge } from '../api/tauriBridge';
@@ -28,10 +34,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSave,
 }) => {
   const [formData, setFormData] = useState<ClientSettings>({ ...settings });
+  const [listenPortText, setListenPortText] = useState(String(settings.listenPort));
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useModalA11y(isOpen, panelRef, onClose);
 
   // Re-sync whenever the modal is reopened (settings may have changed elsewhere).
   useEffect(() => {
-    if (isOpen) setFormData({ ...settings });
+    if (isOpen) {
+      setFormData({ ...settings });
+      setListenPortText(String(settings.listenPort));
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
 
@@ -49,13 +61,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    onSave(formData);
+    const parsedPort = Number.parseInt(listenPortText, 10);
+    const listenPort = Number.isFinite(parsedPort)
+      ? Math.min(65535, Math.max(1024, parsedPort))
+      : settings.listenPort;
+    const maxConcurrentDownloads = Math.max(
+      0,
+      Math.floor(Number(formData.maxConcurrentDownloads) || 0),
+    );
+    const seedRatioLimit = Number.isFinite(formData.seedRatioLimit)
+      ? Math.max(0, Math.min(100, formData.seedRatioLimit))
+      : 0;
+    const seedTimeLimitMinutes = Math.max(
+      0,
+      Math.floor(Number(formData.seedTimeLimitMinutes) || 0),
+    );
+    const peerLimit = Math.max(0, Math.floor(Number(formData.peerLimit) || 0));
+    onSave({
+      ...formData,
+      listenPort,
+      maxConcurrentDownloads,
+      seedRatioLimit,
+      seedTimeLimitMinutes,
+      peerLimit,
+      proxyUrl: formData.proxyUrl.trim(),
+    });
     onClose();
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-fadeIn">
-      <div className="relative w-full max-w-2xl cyber-panel border border-cyber-cyan/40 p-6 rounded-lg text-slate-100 shadow-2xl flex flex-col max-h-[90vh]">
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-title"
+        tabIndex={-1}
+        className="relative w-full max-w-2xl cyber-panel border border-cyber-cyan/40 p-6 rounded-lg text-slate-100 shadow-2xl flex flex-col max-h-[90vh] focus:outline-none"
+      >
         {/* Top Header */}
         <div className="flex items-center justify-between pb-4 border-b border-slate-800">
           <div className="flex items-center space-x-3">
@@ -63,8 +106,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <Settings className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-lg font-bold font-cyber tracking-wider text-transparent bg-clip-text bg-gradient-to-r from-cyber-gold via-white to-cyber-cyan">
-                MAKEMAKE // SYSTEM VAULT & CONFIG
+              <h2
+                id="settings-title"
+                className="text-lg font-bold font-cyber tracking-wider text-transparent bg-clip-text bg-gradient-to-r from-cyber-gold via-white to-cyber-cyan"
+              >
+                MAKEMAKE // SYSTEM VAULT &amp; CONFIG
               </h2>
               <div className="text-[11px] font-mono text-slate-400">
                 TEMPORAL AUTO-BACKUP & PROTOCOL SETTINGS
@@ -73,7 +119,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
 
           <button
+            type="button"
             onClick={onClose}
+            aria-label="Close settings dialog"
             className="text-slate-400 hover:text-white p-1 rounded hover:bg-slate-800 transition-colors"
           >
             <X className="w-5 h-5" />
@@ -357,6 +405,96 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
+          {/* Section 4a: Swarm Queue & Seeding Sentinel */}
+          <div className="p-4 rounded-lg bg-obsidian-950/80 border border-cyber-cyan/30 space-y-4">
+            <div className="flex items-center space-x-2 text-xs font-mono font-bold text-cyber-cyan">
+              <Timer className="w-4 h-4" />
+              <span>SWARM QUEUE &amp; SEEDING SENTINEL</span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-[11px] font-mono text-slate-300 mb-1">
+                  MAX CONCURRENT DOWNLOADS (0 = UNLIMITED):
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={formData.maxConcurrentDownloads}
+                  onChange={(e) =>
+                    setFormData({
+                      ...formData,
+                      maxConcurrentDownloads: Math.max(0, parseInt(e.target.value, 10) || 0),
+                    })
+                  }
+                  className="w-full px-3 py-1.5 rounded bg-obsidian-900 border border-slate-700 font-mono text-xs text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-mono text-slate-300 mb-1">
+                  STOP SEEDING AT RATIO (0 = OFF):
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step={0.1}
+                  value={formData.seedRatioLimit}
+                  onChange={(e) =>
+                    setFormData({
+                      ...formData,
+                      seedRatioLimit: Math.max(0, parseFloat(e.target.value) || 0),
+                    })
+                  }
+                  className="w-full px-3 py-1.5 rounded bg-obsidian-900 border border-slate-700 font-mono text-xs text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-mono text-slate-300 mb-1">
+                  STOP SEEDING AFTER MINUTES (0 = OFF):
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={formData.seedTimeLimitMinutes}
+                  onChange={(e) =>
+                    setFormData({
+                      ...formData,
+                      seedTimeLimitMinutes: Math.max(0, parseInt(e.target.value, 10) || 0),
+                    })
+                  }
+                  className="w-full px-3 py-1.5 rounded bg-obsidian-900 border border-slate-700 font-mono text-xs text-slate-100"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between p-2.5 rounded bg-obsidian-900/60 border border-slate-800">
+              <div className="pr-3">
+                <div className="flex items-center gap-1.5 text-[11px] font-mono text-slate-300">
+                  <ListOrdered className="w-4 h-4 text-cyber-cyan" />
+                  <span>SEQUENTIAL DOWNLOAD BY DEFAULT</span>
+                </div>
+                <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                  New torrents fetch pieces in file order and prefetch the head of the payload for
+                  immediate streaming. Can be toggled per torrent from its context menu.
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={formData.sequentialDownload}
+                onChange={(e) =>
+                  setFormData({ ...formData, sequentialDownload: e.target.checked })
+                }
+                className="w-4 h-4 rounded border-slate-700 text-cyber-cyan focus:ring-0 flex-shrink-0"
+              />
+            </div>
+
+            <div className="text-[10px] font-mono text-slate-500 leading-relaxed">
+              Extra active downloads beyond the concurrency limit are parked and resume
+              automatically as slots free up. Seed limits pause finished swarms once the ratio or
+              time threshold is reached; starting a swarm manually resets its seed clock.
+            </div>
+          </div>
+
           {/* Section 4b: Session Guard (crash-safe resume) */}
           <div className="p-4 rounded-lg bg-obsidian-950/80 border border-cyber-green/30 space-y-3">
             <div className="flex items-center space-x-2 text-xs font-mono font-bold text-cyber-green">
@@ -396,6 +534,64 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
+          {/* Section 4c: Desktop Integration */}
+          <div className="p-4 rounded-lg bg-obsidian-950/80 border border-cyber-cyan/30 space-y-3">
+            <div className="flex items-center space-x-2 text-xs font-mono font-bold text-cyber-cyan">
+              <Monitor className="w-4 h-4" />
+              <span>DESKTOP INTEGRATION &amp; TRAY SENTINEL</span>
+            </div>
+
+            <div className="flex items-center justify-between p-2.5 rounded bg-obsidian-900/60 border border-slate-800">
+              <div className="text-[11px] font-mono text-slate-300">
+                MINIMIZE TO SYSTEM TRAY ON WINDOW CLOSE
+              </div>
+              <input
+                type="checkbox"
+                checked={formData.minimizeToTray}
+                onChange={(e) =>
+                  setFormData({ ...formData, minimizeToTray: e.target.checked })
+                }
+                className="w-4 h-4 rounded border-slate-700 text-cyber-cyan focus:ring-0"
+              />
+            </div>
+
+            <div className="flex items-center justify-between p-2.5 rounded bg-obsidian-900/60 border border-slate-800">
+              <div className="flex items-center gap-1.5 text-[11px] font-mono text-slate-300">
+                <Bell className="w-4 h-4 text-cyber-gold" />
+                <span>DESKTOP NOTIFICATION WHEN A DOWNLOAD COMPLETES</span>
+              </div>
+              <input
+                type="checkbox"
+                checked={formData.notifyOnComplete}
+                onChange={(e) =>
+                  setFormData({ ...formData, notifyOnComplete: e.target.checked })
+                }
+                className="w-4 h-4 rounded border-slate-700 text-cyber-cyan focus:ring-0"
+              />
+            </div>
+
+            <div className="flex items-center justify-between p-2.5 rounded bg-obsidian-900/60 border border-slate-800">
+              <div className="text-[11px] font-mono text-slate-300">
+                START MAKEMAKE AUTOMATICALLY WHEN SIGNING IN (WINDOWS)
+              </div>
+              <input
+                type="checkbox"
+                checked={formData.autostartEnabled}
+                onChange={(e) =>
+                  setFormData({ ...formData, autostartEnabled: e.target.checked })
+                }
+                className="w-4 h-4 rounded border-slate-700 text-cyber-cyan focus:ring-0"
+              />
+            </div>
+
+            <div className="text-[10px] font-mono text-slate-500 leading-relaxed">
+              With min-to-tray enabled, closing the window keeps the swarm running in the system
+              tray; use the tray menu&apos;s Quit action (or disable the option) to exit fully.
+              MakeMake also registers itself as a magnet: handler when no other handler is
+              configured and opens .torrent files handed over by the OS.
+            </div>
+          </div>
+
           {/* Section 5: Network & Theme Settings */}
           <div className="grid grid-cols-2 gap-4">
             <div>
@@ -404,10 +600,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </label>
               <input
                 type="number"
-                value={formData.listenPort}
-                onChange={(e) => setFormData({ ...formData, listenPort: parseInt(e.target.value) || 6881 })}
+                min={1024}
+                max={65535}
+                value={listenPortText}
+                onChange={(e) => setListenPortText(e.target.value)}
                 className="w-full px-3 py-1.5 rounded bg-obsidian-950 border border-slate-700 font-mono text-xs text-slate-100"
               />
+              <div className="mt-1 text-[10px] font-mono text-slate-500 leading-relaxed">
+                Applied on the next launch — restart MakeMake to bind the new port. The live
+                session keeps its current listener until then.
+              </div>
             </div>
 
             <div>
@@ -428,6 +630,82 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <option value="neon-caldera">🌋 Neon-Caldera (Crimson Core)</option>
                 <option value="solar-birdman">🦅 Solar-Birdman (Tangata Gold)</option>
               </select>
+            </div>
+          </div>
+
+          {/* Section 5b: Network Controls */}
+          <div className="p-4 rounded-lg bg-obsidian-950/80 border border-cyber-cyan/30 space-y-3">
+            <div className="flex items-center space-x-2 text-xs font-mono font-bold text-cyber-cyan">
+              <Network className="w-4 h-4" />
+              <span>SWARM NETWORK CONTROLS</span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <label className="flex items-center justify-between p-2.5 rounded bg-obsidian-900/60 border border-slate-800 cursor-pointer">
+                <div className="text-[11px] font-mono text-slate-300">
+                  DHT PARTICIPATION
+                  <div className="text-[10px] text-slate-500">
+                    Discover peers without a tracker (BEP-5)
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={formData.dhtEnabled}
+                  onChange={(e) => setFormData({ ...formData, dhtEnabled: e.target.checked })}
+                  className="w-4 h-4 rounded border-slate-700 text-cyber-cyan focus:ring-0"
+                />
+              </label>
+
+              <label className="flex items-center justify-between p-2.5 rounded bg-obsidian-900/60 border border-slate-800 cursor-pointer">
+                <div className="text-[11px] font-mono text-slate-300">
+                  TRACKER COMMUNICATION
+                  <div className="text-[10px] text-slate-500">
+                    Disable for trackerless/private sessions
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={formData.trackersEnabled}
+                  onChange={(e) => setFormData({ ...formData, trackersEnabled: e.target.checked })}
+                  className="w-4 h-4 rounded border-slate-700 text-cyber-cyan focus:ring-0"
+                />
+              </label>
+
+              <div>
+                <label className="block text-[11px] font-mono text-slate-300 mb-1">
+                  SOCKS5 PROXY URL (OPTIONAL):
+                </label>
+                <input
+                  type="text"
+                  value={formData.proxyUrl}
+                  onChange={(e) => setFormData({ ...formData, proxyUrl: e.target.value })}
+                  placeholder="socks5://127.0.0.1:9050"
+                  className="w-full px-3 py-1.5 rounded bg-obsidian-900 border border-slate-700 font-mono text-xs text-slate-100 placeholder:text-slate-600"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-mono text-slate-300 mb-1">
+                  PER-TORRENT PEER LIMIT (0 = ENGINE DEFAULT):
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={formData.peerLimit}
+                  onChange={(e) =>
+                    setFormData({
+                      ...formData,
+                      peerLimit: Math.max(0, parseInt(e.target.value, 10) || 0),
+                    })
+                  }
+                  className="w-full px-3 py-1.5 rounded bg-obsidian-900 border border-slate-700 font-mono text-xs text-slate-100"
+                />
+              </div>
+            </div>
+
+            <div className="text-[10px] font-mono text-slate-500 leading-relaxed">
+              DHT, tracker communication, proxy and peer limit are bound into the librqbit
+              session: changes are saved immediately and take effect on the next launch.
             </div>
           </div>
 
@@ -453,11 +731,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="pt-4 border-t border-slate-800 flex items-center justify-between">
           <div className="text-[11px] font-mono text-slate-400 flex items-center gap-1.5">
             <ShieldCheck className="w-4 h-4 text-cyber-green" />
-            <span>CONFIG VERIFIED & ENCRYPTED</span>
+            <span>STORED LOCALLY ON THIS DEVICE</span>
           </div>
 
           <div className="flex items-center space-x-3">
             <button
+              type="button"
               onClick={onClose}
               className="px-4 py-2 rounded text-xs font-mono font-bold text-slate-400 hover:text-white transition-colors"
             >
@@ -465,6 +744,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </button>
 
             <button
+              type="button"
               onClick={handleFormSubmit}
               className="cyber-button px-6 py-2 bg-gradient-to-r from-cyber-gold to-cyber-cyan text-black font-bold font-mono text-xs uppercase tracking-wider shadow-glow-gold flex items-center space-x-1.5"
             >

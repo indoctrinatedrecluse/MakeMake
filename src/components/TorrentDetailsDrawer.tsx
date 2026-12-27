@@ -18,6 +18,13 @@ import {
   Square,
   Save,
   ExternalLink,
+  PlayCircle,
+  SlidersHorizontal,
+  RefreshCw,
+  Timer,
+  Folder,
+  Tag,
+  ListOrdered,
 } from 'lucide-react';
 import { TorrentItem, TorrentFileItem, TorrentFilesPayload, PeerDetail, TorrentDiskUsage } from '../types/torrent';
 import { CyberProgressBar } from './gizmos/CyberProgressBar';
@@ -43,6 +50,29 @@ interface TorrentDetailsDrawerProps {
   onRevealPath?: (path: string) => void;
   onOpenPath?: (path: string) => void;
   onApplyFileSelection?: (id: string, files: number[]) => void;
+  onStreamFile?: (torrent: TorrentItem, file: TorrentFileItem) => void;
+  onEditMeta?: (torrent: TorrentItem) => void;
+  onReannounce?: (torrent: TorrentItem) => void;
+}
+
+const STREAMABLE_EXTENSIONS = new Set([
+  'mp4', 'm4v', 'mkv', 'webm', 'avi', 'mov', 'ts', 'm2ts', 'ogv',
+  'mp3', 'm4a', 'flac', 'ogg', 'opus', 'wav', 'aac',
+]);
+
+const isStreamableFile = (file: TorrentFileItem): boolean => {
+  const name = (file.path || file.name || '').toLowerCase();
+  const ext = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : '';
+  return STREAMABLE_EXTENSIONS.has(ext);
+};
+
+function formatSeedTime(seconds: number): string {
+  if (seconds <= 0) return '—';
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
+  const hours = Math.floor(seconds / 3600);
+  const mins = Math.floor((seconds % 3600) / 60);
+  return `${hours}h ${mins}m`;
 }
 
 export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
@@ -55,6 +85,9 @@ export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
   onRevealPath,
   onOpenPath,
   onApplyFileSelection,
+  onStreamFile,
+  onEditMeta,
+  onReannounce,
 }) => {
   const [activeTab, setActiveTab] = useState<DetailTab>('overview');
   const [isExpanded, setIsExpanded] = useState(false);
@@ -196,13 +229,27 @@ export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
     };
   }, [isOpen, activeTab, torrent.id]);
 
+  const copyResetRef = useRef<number | undefined>(undefined);
+  useEffect(
+    () => () => {
+      if (copyResetRef.current) window.clearTimeout(copyResetRef.current);
+    },
+    [],
+  );
+
   if (!isOpen) return null;
 
-  const handleCopyHash = () => {
-    navigator.clipboard.writeText(torrent.infoHash);
-    setCopiedHash(true);
+  const handleCopyHash = async () => {
     cyberAudio.playClick();
-    setTimeout(() => setCopiedHash(false), 2000);
+    try {
+      await navigator.clipboard.writeText(torrent.infoHash);
+      setCopiedHash(true);
+      if (copyResetRef.current) window.clearTimeout(copyResetRef.current);
+      copyResetRef.current = window.setTimeout(() => setCopiedHash(false), 2000);
+    } catch {
+      // Clipboard access can be denied by the OS/webview; never leave the "copied" tick on.
+      setCopiedHash(false);
+    }
   };
 
   // Real announce URLs reported by the torrent metadata (empty = DHT-only swarm).
@@ -252,16 +299,20 @@ export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
         {/* Right Drawer Controls: Maximize/Minimize & Close */}
         <div className="flex items-center space-x-2">
           <button
+            type="button"
             onClick={() => setIsExpanded(!isExpanded)}
-            className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+            className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-cyber-cyan"
             title={isExpanded ? 'Restore Height' : 'Expand Drawer'}
+            aria-label={isExpanded ? 'Restore inspector height' : 'Expand inspector'}
           >
             {isExpanded ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
           </button>
           <button
+            type="button"
             onClick={onClose}
-            className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+            className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-cyber-cyan"
             title="Close Drawer"
+            aria-label="Close inspector"
           >
             <X className="w-4 h-4" />
           </button>
@@ -304,9 +355,11 @@ export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
                   <div className="flex items-center space-x-2 mt-0.5">
                     <span className="text-[11px] text-cyber-cyan truncate">{torrent.infoHash}</span>
                     <button
-                      onClick={handleCopyHash}
+                      type="button"
+                      onClick={() => void handleCopyHash()}
                       className="text-slate-400 hover:text-white"
                       title="Copy Info Hash"
+                      aria-label={copiedHash ? 'Info hash copied' : 'Copy info hash'}
                     >
                       {copiedHash ? <Check className="w-3.5 h-3.5 text-cyber-green" /> : <Copy className="w-3.5 h-3.5" />}
                     </button>
@@ -326,6 +379,26 @@ export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {((torrent.category ?? '').trim() !== '' || (torrent.tags ?? []).length > 0) && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {(torrent.category ?? '').trim() !== '' && (
+                      <span className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-cyber-cyan/10 border border-cyber-cyan/30 text-[10px] text-cyber-cyan">
+                        <Folder className="w-2.5 h-2.5" />
+                        {torrent.category}
+                      </span>
+                    )}
+                    {(torrent.tags ?? []).map((tag) => (
+                      <span
+                        key={tag}
+                        className="flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-cyber-gold/10 border border-cyber-gold/30 text-[10px] text-cyber-gold"
+                      >
+                        <Tag className="w-2.5 h-2.5" />
+                        {tag}
+                      </span>
+                    ))}
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-800/80 text-[11px]">
                   <div>
@@ -423,7 +496,64 @@ export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
                     <span className="text-slate-500">SEEDED:</span>{' '}
                     <strong className="text-slate-200">{formatBytes(torrent.uploadedBytes)}</strong>
                   </div>
+                  <div>
+                    <span className="text-slate-500">RATIO:</span>{' '}
+                    <strong className="text-cyber-gold">
+                      {(torrent.ratio ?? 0) > 0
+                        ? (torrent.ratio ?? 0).toFixed(2)
+                        : torrent.downloadedBytes > 0
+                          ? (torrent.uploadedBytes / torrent.downloadedBytes).toFixed(2)
+                          : '0.00'}
+                    </strong>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <Timer className="w-3 h-3 text-slate-500" />
+                    <span className="text-slate-500">SEED TIME:</span>{' '}
+                    <strong className="text-slate-200">
+                      {formatSeedTime(torrent.seedTimeSeconds ?? 0)}
+                    </strong>
+                  </div>
+                  {((torrent.downloadLimit ?? 0) > 0 || (torrent.uploadLimit ?? 0) > 0) && (
+                    <div className="col-span-2 text-[10px] text-slate-400">
+                      CAPS:{' '}
+                      <strong className="text-cyber-cyan">
+                        {(torrent.downloadLimit ?? 0) > 0
+                          ? `${Math.round((torrent.downloadLimit ?? 0) / 1024)} KB/s DL`
+                          : 'DL ∞'}
+                      </strong>{' '}
+                      /{' '}
+                      <strong className="text-cyber-red">
+                        {(torrent.uploadLimit ?? 0) > 0
+                          ? `${Math.round((torrent.uploadLimit ?? 0) / 1024)} KB/s UL`
+                          : 'UL ∞'}
+                      </strong>
+                    </div>
+                  )}
                 </div>
+
+                {torrent.seedLimitReached && (
+                  <div className="p-2 rounded border border-cyber-gold/40 bg-cyber-gold/10 text-[10px] text-cyber-gold font-mono">
+                    Seeding stopped automatically — the configured ratio or time limit was reached.
+                  </div>
+                )}
+
+                {torrent.sequential && (
+                  <div className="flex items-center gap-1.5 text-[10px] font-mono text-cyber-cyan">
+                    <ListOrdered className="w-3.5 h-3.5" />
+                    <span>SEQUENTIAL PIECE ORDER &amp; PREFETCH ACTIVE</span>
+                  </div>
+                )}
+
+                {onEditMeta && (
+                  <button
+                    type="button"
+                    onClick={() => onEditMeta(torrent)}
+                    className="w-full px-3 py-1.5 rounded bg-obsidian-950 border border-slate-700 hover:border-cyber-gold/60 text-[11px] font-mono text-slate-300 hover:text-cyber-gold flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    EDIT PARAMETERS
+                  </button>
+                )}
               </div>
             </div>
 
@@ -451,9 +581,11 @@ export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
                 <div className="flex justify-between">
                   <span className="text-slate-400">SWARM RATIO:</span>
                   <span className="text-cyber-gold font-bold">
-                    {torrent.downloadedBytes > 0
-                      ? (torrent.uploadedBytes / torrent.downloadedBytes).toFixed(2)
-                      : '0.00'}
+                    {(torrent.ratio ?? 0) > 0
+                      ? (torrent.ratio ?? 0).toFixed(2)
+                      : torrent.downloadedBytes > 0
+                        ? (torrent.uploadedBytes / torrent.downloadedBytes).toFixed(2)
+                        : '0.00'}
                   </span>
                 </div>
                 <div className="flex justify-between">
@@ -474,7 +606,12 @@ export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-400">PRIORITY:</span>
-                  <span className="text-cyber-gold font-bold uppercase">{torrent.priority}</span>
+                  <span
+                    className="text-cyber-gold font-bold uppercase"
+                    title="Higher-priority downloads preempt lower tiers; parked torrents resume automatically when the higher tier finishes"
+                  >
+                    {torrent.priority}
+                  </span>
                 </div>
               </div>
             </div>
@@ -525,12 +662,12 @@ export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
               <table className="w-full text-left divide-y divide-slate-800 text-[11px]">
                 <thead className="bg-obsidian-900 text-slate-400 font-bold">
                   <tr>
-                    <th className="px-3 py-2">PEER ADDRESS</th>
-                    <th className="px-3 py-2">STATE</th>
-                    <th className="px-3 py-2">CLIENT</th>
-                    <th className="px-3 py-2">TRANSPORT</th>
-                    <th className="px-3 py-2">DOWN</th>
-                    <th className="px-3 py-2">UP</th>
+                    <th scope="col" className="px-3 py-2">PEER ADDRESS</th>
+                    <th scope="col" className="px-3 py-2">STATE</th>
+                    <th scope="col" className="px-3 py-2">CLIENT</th>
+                    <th scope="col" className="px-3 py-2">TRANSPORT</th>
+                    <th scope="col" className="px-3 py-2">DOWN</th>
+                    <th scope="col" className="px-3 py-2">UP</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60 bg-obsidian-950/80">
@@ -630,13 +767,12 @@ export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
               <table className="w-full text-left divide-y divide-slate-800 text-[11px]">
                 <thead className="bg-obsidian-900 text-slate-400 font-bold">
                   <tr>
-                    <th className="px-2 py-2 w-8">DL</th>
-                    <th className="px-3 py-2">#</th>
-                    <th className="px-3 py-2">FILE PATH</th>
-                    <th className="px-3 py-2">TOTAL SIZE</th>
-                    <th className="px-3 py-2">PROGRESS</th>
-                    <th className="px-3 py-2">PRIORITY</th>
-                    <th className="px-3 py-2">ACTIONS</th>
+                    <th scope="col" className="px-2 py-2 w-8">DL</th>
+                    <th scope="col" className="px-3 py-2">#</th>
+                    <th scope="col" className="px-3 py-2">FILE PATH</th>
+                    <th scope="col" className="px-3 py-2">TOTAL SIZE</th>
+                    <th scope="col" className="px-3 py-2">PROGRESS</th>
+                    <th scope="col" className="px-3 py-2">ACTIONS</th>
                   </tr>
                 </thead>
               <tbody className="divide-y divide-slate-800/60 bg-obsidian-950/80">
@@ -653,6 +789,7 @@ export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
                   <tr key={file.index} className="hover:bg-slate-800/40">
                     <td className="px-2 py-2">
                       <button
+                        type="button"
                         onClick={() => {
                           const next = new Set(selection);
                           if (next.has(file.index)) next.delete(file.index);
@@ -662,6 +799,9 @@ export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
                           cyberAudio.playClick();
                         }}
                         title="Include or exclude this file from the download"
+                        aria-label={`Download ${file.path || file.name}`}
+                        aria-pressed={isChecked}
+                        className="focus:outline-none focus-visible:ring-2 focus-visible:ring-cyber-cyan rounded"
                       >
                         {isChecked ? (
                           <CheckSquare className="w-4 h-4 text-cyber-cyan" />
@@ -685,23 +825,33 @@ export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
                       </div>
                     </td>
                     <td className="px-3 py-2">
-                      <span className="px-2 py-0.5 rounded bg-slate-800 text-cyber-cyan border border-slate-700 text-[10px] font-bold">
-                        {torrent.priority.toUpperCase()}
-                      </span>
-                    </td>
-                    <td className="px-3 py-2">
                       <div className="flex items-center gap-2">
+                        {onStreamFile && isStreamableFile(file) && (
+                          <button
+                            type="button"
+                            onClick={() => onStreamFile(torrent, file)}
+                            className="text-slate-400 hover:text-cyber-green"
+                            title="Stream this media file now (plays through the local loopback bridge while it downloads)"
+                            aria-label={`Stream ${file.path || file.name}`}
+                          >
+                            <PlayCircle className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         <button
+                          type="button"
                           onClick={() => onOpenPath?.(filePath)}
                           className="text-slate-400 hover:text-cyber-cyan"
                           title="Open this file with the default app"
+                          aria-label={`Open ${file.path || file.name}`}
                         >
                           <ExternalLink className="w-3.5 h-3.5" />
                         </button>
                         <button
+                          type="button"
                           onClick={() => onRevealPath?.(filePath)}
                           className="text-slate-400 hover:text-cyber-gold"
                           title="Reveal this file in Explorer"
+                          aria-label={`Reveal ${file.path || file.name} in file manager`}
                         >
                           <FolderOpen className="w-3.5 h-3.5" />
                         </button>
@@ -712,7 +862,7 @@ export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
                 })}
                 {files.length > shownFiles.length && (
                   <tr>
-                    <td colSpan={7} className="px-3 py-2 text-center">
+                    <td colSpan={6} className="px-3 py-2 text-center">
                       <button
                         onClick={() => setVisibleFiles((current) => current + FILES_PAGE)}
                         className="text-[11px] font-mono text-cyber-cyan hover:underline"
@@ -745,13 +895,41 @@ export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
 
         {/* TAB 6: TRACKERS */}
         {activeTab === 'trackers' && (
-          <div className="rounded border border-slate-800 overflow-hidden">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+              <div className="text-slate-400">
+                Tracker edits and re-announce rebuild the live swarm with the same resume data.
+              </div>
+              <div className="flex items-center gap-2 flex-shrink-0">
+                {onReannounce && (
+                  <button
+                    type="button"
+                    onClick={() => onReannounce(torrent)}
+                    className="px-3 py-1.5 rounded bg-obsidian-900 border border-slate-700 text-slate-300 hover:text-cyber-cyan hover:border-cyber-cyan/50 flex items-center gap-1.5"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    FORCE RE-ANNOUNCE
+                  </button>
+                )}
+                {onEditMeta && (
+                  <button
+                    type="button"
+                    onClick={() => onEditMeta(torrent)}
+                    className="px-3 py-1.5 rounded bg-obsidian-900 border border-slate-700 text-slate-300 hover:text-cyber-gold hover:border-cyber-gold/50 flex items-center gap-1.5"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    EDIT TRACKERS
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="rounded border border-slate-800 overflow-hidden">
             <table className="w-full text-left divide-y divide-slate-800 text-[11px]">
               <thead className="bg-obsidian-900 text-slate-400 font-bold">
                 <tr>
-                  <th className="px-3 py-2">ORACLE ANNOUNCE URL</th>
-                  <th className="px-3 py-2">TRANSPORT</th>
-                  <th className="px-3 py-2">ENGINE</th>
+                  <th scope="col" className="px-3 py-2">ORACLE ANNOUNCE URL</th>
+                  <th scope="col" className="px-3 py-2">TRANSPORT</th>
+                  <th scope="col" className="px-3 py-2">ENGINE</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60 bg-obsidian-950/80">
@@ -781,6 +959,7 @@ export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
                 )}
               </tbody>
             </table>
+            </div>
           </div>
         )}
       </div>

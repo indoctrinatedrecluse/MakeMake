@@ -29,6 +29,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+// On Windows a junction is a reparse point, not a symlink; `file_type().is_symlink()`
+// covers both in current std, but the attribute check is explicit and future-proof.
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt as _;
+
 use fs4::FileExt as _;
 
 use crate::models::TorrentDiskUsage;
@@ -60,10 +65,13 @@ pub fn prepare_payload(output_dir: &Path, files: &[(PathBuf, u64)]) -> io::Resul
     let mut prepared_dirs: HashSet<PathBuf> = HashSet::new();
 
     for (relative, _length) in files {
-        let target = output_dir.join(relative);
+        let Some(target) = safe_payload_path(output_dir, relative) else {
+            summary.skipped += 1;
+            continue;
+        };
 
-        if let Ok(meta) = fs::metadata(&target) {
-            if meta.is_file() {
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.is_file() && !is_link_like(&meta) {
                 summary.existing += 1;
                 // An empty file is a placeholder (a previous add that never started):
                 // make sure it carries the sparse flag so librqbit's extension is free.
@@ -83,13 +91,34 @@ pub fn prepare_payload(output_dir: &Path, files: &[(PathBuf, u64)]) -> io::Resul
                 fs::create_dir_all(parent)?;
             }
         }
+        // Re-check after creating parents: a link could have been placed in the tree in
+        // the meantime, and every write must stay inside `output_dir`.
+        let Some(target) = safe_payload_path(output_dir, relative) else {
+            summary.skipped += 1;
+            continue;
+        };
 
-        let file = OpenOptions::new()
-            .create(true)
+        let file = match OpenOptions::new()
+            .create_new(true)
             .read(true)
             .write(true)
-            .truncate(false)
-            .open(&target)?;
+            .open(&target)
+        {
+            Ok(file) => file,
+            // Appeared between the check and the open: leave it alone.
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let regular = fs::symlink_metadata(&target)
+                    .map(|meta| meta.is_file() && !is_link_like(&meta))
+                    .unwrap_or(false);
+                if regular {
+                    summary.existing += 1;
+                } else {
+                    summary.skipped += 1;
+                }
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         mark_sparse(&file)?;
         summary.files += 1;
     }
@@ -152,12 +181,14 @@ pub fn measure_usage(output_dir: &Path, files: &[PathBuf]) -> TorrentDiskUsage {
     let mut usage = TorrentDiskUsage::default();
 
     for relative in files {
-        let target = output_dir.join(relative);
-        // A file that does not exist yet contributes nothing.
-        let Ok(meta) = fs::metadata(&target) else {
+        let Some(target) = safe_payload_path(output_dir, relative) else {
             continue;
         };
-        if !meta.is_file() {
+        // A file that does not exist yet contributes nothing.
+        let Ok(meta) = fs::symlink_metadata(&target) else {
+            continue;
+        };
+        if !meta.is_file() || is_link_like(&meta) {
             continue;
         }
         usage.files += 1;
@@ -213,10 +244,13 @@ pub fn measure_presence(output_dir: &Path, files: &[(PathBuf, u64)]) -> PayloadP
         presence.files_total += 1;
         presence.bytes_total += *declared;
 
-        let Ok(meta) = fs::metadata(output_dir.join(relative)) else {
+        let Some(target) = safe_payload_path(output_dir, relative) else {
             continue;
         };
-        if !meta.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&target) else {
+            continue;
+        };
+        if !meta.is_file() || is_link_like(&meta) {
             continue;
         }
 
@@ -287,15 +321,13 @@ pub fn wipe_payload(output_dir: &Path, files: &[(PathBuf, u64)]) -> io::Result<u
     let mut touched_dirs: Vec<PathBuf> = Vec::new();
 
     for (relative, _length) in files {
-        let target = output_dir.join(relative);
-        if !is_safe_child(output_dir, &target) {
+        let Some(target) = safe_payload_path(output_dir, relative) else {
             continue;
-        }
+        };
         let Ok(meta) = fs::symlink_metadata(&target) else {
             continue;
         };
-        let file_type = meta.file_type();
-        if !file_type.is_file() || file_type.is_symlink() {
+        if !meta.file_type().is_file() || is_link_like(&meta) {
             // A directory (or a link) on a payload path is not ours to delete.
             continue;
         }
@@ -327,6 +359,11 @@ pub fn wipe_payload(output_dir: &Path, files: &[(PathBuf, u64)]) -> io::Result<u
 fn prune_empty_dirs(root: &Path, dir: PathBuf) {
     let mut current = dir;
     while current != root && current.starts_with(root) {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_dir() && !is_link_like(&meta) => {}
+            // Never follow or remove a link/junction, and do not walk past it.
+            _ => break,
+        }
         if fs::remove_dir(&current).is_err() {
             // Not empty (or not removable): its parents are not empty either.
             break;
@@ -338,24 +375,63 @@ fn prune_empty_dirs(root: &Path, dir: PathBuf) {
     }
 }
 
-/// Is `candidate` a path strictly inside `root`, with no `..` escape?
-///
-/// Metadata that comes from a torrent file is validated by librqbit, but this is the one
-/// place where a malformed path would translate into `remove_file`, so it is checked again.
-fn is_safe_child(root: &Path, candidate: &Path) -> bool {
-    let Ok(relative) = candidate.strip_prefix(root) else {
-        return false;
-    };
-
-    let mut depth = 0usize;
-    for component in relative.components() {
-        match component {
-            Component::Normal(_) => depth += 1,
-            // `..`, a root, a drive prefix or `.` is never a legitimate payload component.
-            _ => return false,
+/// A symlink or (on Windows) any reparse point such as a directory junction.
+fn is_link_like(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
         }
     }
-    depth > 0
+    false
+}
+
+/// Resolve `relative` under `root`, refusing anything that could leave `root`.
+///
+/// Checks two things that lexical validation alone misses:
+/// * every component must be a plain name (no `..`, root, or drive prefix);
+/// * no existing prefix — intermediate directory or the target itself — may be a symlink or
+///   Windows reparse point, because deleting or creating through one would act on a path
+///   outside the torrent's folder.
+///
+/// Returns the joined path only when it is safe to touch. A missing sub-path is fine: it
+/// simply does not exist yet (or any more).
+fn safe_payload_path(root: &Path, relative: &Path) -> Option<PathBuf> {
+    let component_count = relative.components().count();
+    if component_count == 0 {
+        return None;
+    }
+    for component in relative.components() {
+        match component {
+            Component::Normal(_) => {}
+            // `..`, a root, a drive prefix or `.` is never a legitimate payload component.
+            _ => return None,
+        }
+    }
+
+    let mut current = root.to_path_buf();
+    for (index, component) in relative.components().enumerate() {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if is_link_like(&meta) {
+                    return None;
+                }
+                let is_last = index + 1 == component_count;
+                if !is_last && !meta.is_dir() {
+                    return None;
+                }
+            }
+            // Nothing below a missing component can exist yet.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(_) => return None,
+        }
+    }
+    Some(root.join(relative))
 }
 
 /// One finished (or running) payload wipe.
@@ -407,14 +483,14 @@ pub fn purge_payload(
     let mut touched_dirs: Vec<PathBuf> = Vec::new();
 
     for (relative, _length) in files {
-        let target = output_dir.join(relative);
+        let Some(target) = safe_payload_path(output_dir, relative) else {
+            progress.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
         progress.fetch_add(1, Ordering::Relaxed);
 
-        if !is_safe_child(output_dir, &target) {
-            continue;
-        }
         match fs::symlink_metadata(&target) {
-            Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {}
+            Ok(meta) if meta.file_type().is_file() && !is_link_like(&meta) => {}
             // Already gone, or something that is not ours to delete.
             _ => continue,
         }
@@ -442,10 +518,13 @@ pub fn purge_payload(
         prune_empty_dirs(output_dir, dir);
     }
 
-    // The per-torrent folder itself: only if it is completely empty, and only after a few
-    // retries (a Windows file that was just deleted can still be "delete pending" for a
-    // moment, which makes `remove_dir` fail with ERROR_DIR_NOT_EMPTY).
-    if summary.failed == 0 {
+    // The per-torrent folder itself: only a real directory, only if it is completely empty,
+    // and only after a few retries (a Windows file that was just deleted can still be
+    // "delete pending" for a moment, which makes `remove_dir` fail with ERROR_DIR_NOT_EMPTY).
+    let output_is_real_dir = fs::symlink_metadata(output_dir)
+        .map(|meta| meta.is_dir() && !is_link_like(&meta))
+        .unwrap_or(false);
+    if summary.failed == 0 && output_is_real_dir {
         for attempt in 0..PURGE_ATTEMPTS {
             match fs::remove_dir(output_dir) {
                 Ok(()) => {
@@ -801,6 +880,62 @@ mod tests {
 
         assert_eq!(wipe_payload(&output, &files).unwrap(), 0);
         assert!(victim.is_file(), "the escape attempt must be ignored");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    fn link_dir(target: &Path, link: &Path) -> io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(windows)]
+    fn link_dir(target: &Path, link: &Path) -> io::Result<()> {
+        std::os::windows::fs::symlink_dir(target, link)
+    }
+
+    /// A link/junction placed inside the torrent folder must not let a payload path write to,
+    /// measure, or delete anything outside the folder.
+    #[test]
+    fn links_inside_the_payload_folder_cannot_escape_the_root() {
+        let root =
+            std::env::temp_dir().join(format!("makemake-link-escape-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let outside = root.join("outside");
+        let output = root.join("torrent");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&output).unwrap();
+        fs::write(outside.join("victim.txt"), b"keep me").unwrap();
+
+        // Creating a directory link needs Developer Mode or elevation on Windows; skip the
+        // test rather than failing when the platform refuses.
+        if link_dir(&outside, &output.join("link")).is_err() {
+            fs::remove_dir_all(&root).ok();
+            return;
+        }
+
+        let prepared = prepare_payload(&output, &[(PathBuf::from("link/new.bin"), 10)]).unwrap();
+        assert_eq!(prepared.files, 0, "must not create a file through a link");
+        assert!(!outside.join("new.bin").exists());
+
+        let files = vec![(PathBuf::from("link/victim.txt"), 7u64)];
+        assert_eq!(
+            measure_presence(&output, &files).files_present,
+            0,
+            "must not report files behind a link as payload"
+        );
+        assert_eq!(
+            measure_usage(&output, &[PathBuf::from("link/victim.txt")]).files,
+            0
+        );
+        assert_eq!(wipe_payload(&output, &files).unwrap(), 0);
+        let summary = purge_payload(&output, &files, &AtomicUsize::new(0)).unwrap();
+        assert_eq!(summary.removed, 0);
+        assert!(outside.join("victim.txt").is_file(), "victim must survive");
+        assert!(
+            fs::symlink_metadata(output.join("link")).is_ok(),
+            "the link itself is left alone"
+        );
 
         fs::remove_dir_all(&root).ok();
     }

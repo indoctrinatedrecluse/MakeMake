@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+env:
+  # Opt all JavaScript actions into the current Node runtime ahead of the Node 20 removal.
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
 jobs:
   release:
     name: Build Windows installer & publish release
@@ -16,12 +20,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Setup Rust toolchain

@@ -12,6 +12,7 @@ import {
   PauseCircle,
   PlayCircle,
   Download,
+  Activity,
 } from 'lucide-react';
 import { SystemStats } from '../types/torrent';
 
@@ -27,6 +28,7 @@ interface HeaderProps {
   updateAvailable?: boolean;
   isCheckingUpdate?: boolean;
   updaterEnabled?: boolean;
+  onOpenDiagnostics?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -41,6 +43,7 @@ export const Header: React.FC<HeaderProps> = ({
   updateAvailable = false,
   isCheckingUpdate = false,
   updaterEnabled = true,
+  onOpenDiagnostics,
 }) => {
   return (
     <header className="h-16 px-5 border-b border-cyber-cyan/20 bg-obsidian-950/90 backdrop-blur-md flex items-center justify-between select-none z-30">
@@ -152,6 +155,19 @@ export const Header: React.FC<HeaderProps> = ({
           >
             <Download className={`w-4 h-4 ${isCheckingUpdate ? 'animate-pulse' : ''}`} />
             {updateAvailable && <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-cyber-gold" />}
+          </button>
+        )}
+
+        {/* Diagnostics Console */}
+        {onOpenDiagnostics && (
+          <button
+            type="button"
+            onClick={onOpenDiagnostics}
+            className="p-2 rounded bg-obsidian-900 border border-slate-800 text-slate-400 hover:text-cyber-cyan hover:border-cyber-cyan/50 transition-colors"
+            title="Diagnostics Console & Logs"
+            aria-label="Open diagnostics console"
+          >
+            <Activity className="w-4 h-4" />
           </button>
         )}
 

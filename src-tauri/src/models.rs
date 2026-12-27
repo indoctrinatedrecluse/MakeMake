@@ -150,6 +150,32 @@ pub struct TorrentItem {
     /// A tracker scrape for this torrent is running right now (drives the UI's radar sweep).
     #[serde(default)]
     pub swarm_refreshing: bool,
+    /// User-assigned category (persisted per info hash, empty = uncategorised).
+    #[serde(default)]
+    pub category: String,
+    /// Free-form tags persisted per info hash.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Sequential piece order is enabled for this torrent.
+    #[serde(default)]
+    pub sequential: bool,
+    /// Torrent is parked by the "max concurrent downloads" queue, not by the user.
+    #[serde(default)]
+    pub queue_deferred: bool,
+    /// Upload/download ratio (0 when nothing has been downloaded yet).
+    #[serde(default)]
+    pub ratio: f32,
+    /// Seconds spent seeding since completion (0 when not completed).
+    #[serde(default)]
+    pub seed_time_seconds: i64,
+    /// Seeding was stopped automatically by a ratio or time limit.
+    #[serde(default)]
+    pub seed_limit_reached: bool,
+    /// Per-torrent speed caps in bytes/sec (0 = inherit global/unlimited).
+    #[serde(default)]
+    pub download_limit: u64,
+    #[serde(default)]
+    pub upload_limit: u64,
 }
 
 /// One in-flight or just-finished payload wipe ("Purge Monolith & Files").
@@ -228,6 +254,9 @@ pub struct ClientSettings {
     pub seed_after_complete: bool,
     pub listen_port: u16,
     pub enable_sound_fx: bool,
+    /// Show the ambient looping backdrop video.
+    #[serde(default = "default_true")]
+    pub bg_video_enabled: bool,
     pub theme: String,
     /// Re-start the torrents that were active when the app was last closed.
     ///
@@ -236,6 +265,39 @@ pub struct ClientSettings {
     /// re-armed on the next launch or left dormant.
     #[serde(default = "default_true")]
     pub resume_on_launch: bool,
+    /// Maximum simultaneous downloading torrents (0 = unlimited).
+    #[serde(default)]
+    pub max_concurrent_downloads: u32,
+    /// Stop seeding once uploaded/downloaded reaches this ratio (0 = no limit).
+    #[serde(default)]
+    pub seed_ratio_limit: f32,
+    /// Stop seeding after this many minutes (0 = no limit).
+    #[serde(default)]
+    pub seed_time_limit_minutes: u32,
+    /// DHT participation (applied on the next launch).
+    #[serde(default = "default_true")]
+    pub dht_enabled: bool,
+    /// Tracker communication (applied on the next launch).
+    #[serde(default = "default_true")]
+    pub trackers_enabled: bool,
+    /// Optional SOCKS5 proxy URL, e.g. socks5://127.0.0.1:9050 (next launch).
+    #[serde(default)]
+    pub proxy_url: String,
+    /// Per-torrent peer connection cap (0 = engine default, next launch).
+    #[serde(default)]
+    pub peer_limit: u32,
+    /// Download pieces in file order by default for new torrents.
+    #[serde(default)]
+    pub sequential_download: bool,
+    /// Keep MakeMake in the system tray when the window is minimised/closed.
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    /// Send a desktop notification when a download completes.
+    #[serde(default = "default_true")]
+    pub notify_on_complete: bool,
+    /// Launch MakeMake when the user signs in (Windows Run key).
+    #[serde(default)]
+    pub autostart_enabled: bool,
 }
 
 fn default_true() -> bool {
@@ -292,6 +354,12 @@ pub struct SystemStats {
     pub paused_torrents: usize,
     pub completed_torrents: usize,
     pub total_downloaded_all_time: u64,
+    /// Total bytes uploaded this session.
+    #[serde(default)]
+    pub total_uploaded_all_time: u64,
+    /// Global upload/download ratio.
+    #[serde(default)]
+    pub global_ratio: f32,
     /// Torrents librqbit restored from its session database on this launch.
     pub restored_torrents: u32,
     /// Of those, the ones MakeMake re-armed automatically.

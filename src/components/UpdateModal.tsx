@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { Download, Rocket, X } from 'lucide-react';
 import type { Update } from '@tauri-apps/plugin-updater';
+import { useModalA11y } from '../hooks/useModalA11y';
 
 interface UpdateModalProps {
   update: Update | null;
@@ -21,7 +22,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   onClose,
   onInstall,
 }) => {
-  if (!update && !isChecking) return null;
+  const panelRef = useRef<HTMLElement | null>(null);
+  const isOpen = !!update || isChecking;
+  useModalA11y(isOpen, panelRef, onClose, { escapeDisabled: isInstalling || isChecking });
+
+  if (!isOpen) return null;
 
   const progress = contentLength && contentLength > 0
     ? Math.min(100, Math.round((downloadedBytes / contentLength) * 100))
@@ -30,10 +35,12 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   return (
     <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-fadeIn" role="presentation">
       <section
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="update-title"
-        className="cyber-panel w-full max-w-lg rounded-lg border border-cyber-cyan/40 p-6 text-slate-100 shadow-2xl"
+        tabIndex={-1}
+        className="cyber-panel w-full max-w-lg rounded-lg border border-cyber-cyan/40 p-6 text-slate-100 shadow-2xl focus:outline-none"
       >
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-start gap-3">
@@ -92,9 +99,10 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               </button>
               <button
                 type="button"
+                data-autofocus
                 onClick={onInstall}
                 disabled={isInstalling}
-                className="flex items-center gap-2 rounded bg-gradient-to-r from-cyber-cyan to-cyber-teal px-4 py-2 font-mono text-[11px] font-bold text-black disabled:cursor-wait disabled:opacity-60"
+                className="flex items-center gap-2 rounded bg-gradient-to-r from-cyber-cyan to-cyber-teal px-4 py-2 font-mono text-[11px] font-bold text-black disabled:cursor-wait disabled:opacity-60 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyber-cyan"
               >
                 <Rocket className="h-4 w-4" />
                 {isInstalling ? 'INSTALLING…' : 'INSTALL & RESTART'}

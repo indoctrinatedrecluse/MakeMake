@@ -133,7 +133,20 @@ export const FooterStatusBar: React.FC<FooterStatusBarProps> = ({
         {/* All-time data */}
         <div className="hidden sm:flex items-center space-x-1.5 text-slate-400">
           <HardDrive className="w-3.5 h-3.5" />
-          <span>SESSION INGESTED: <strong className="text-slate-200">{formatBytes(stats.totalDownloadedAllTime)}</strong></span>
+          <span>
+            SESSION INGESTED: <strong className="text-slate-200">{formatBytes(stats.totalDownloadedAllTime)}</strong>
+          </span>
+          <span className="text-slate-600">·</span>
+          <span title="Total bytes uploaded across all swarms">
+            SEEDED: <strong className="text-slate-200">{formatBytes(stats.totalUploadedAllTime ?? 0)}</strong>
+          </span>
+          <span className="text-slate-600">·</span>
+          <span title="Global upload / download ratio across the current queue">
+            RATIO:{' '}
+            <strong className="text-cyber-gold">
+              {(stats.globalRatio ?? 0).toFixed(2)}
+            </strong>
+          </span>
         </div>
 
         {/* Free space on the download volume — the number that used to be a mystery

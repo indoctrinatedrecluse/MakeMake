@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { AlertTriangle, Trash2, X } from 'lucide-react';
+import { useModalA11y } from '../hooks/useModalA11y';
 
 interface ConfirmModalProps {
   isOpen: boolean;
@@ -24,15 +25,23 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
   onConfirm,
   onCancel,
 }) => {
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useModalA11y(isOpen, panelRef, onCancel);
+
   if (!isOpen) return null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fadeIn">
       {/* Outer Panel with Cyber Cut Corners and Hazard Striping */}
       <div
+        ref={panelRef}
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="confirm-title"
+        tabIndex={-1}
         className={`relative w-full max-w-lg p-6 rounded-lg ${
           isDestructive ? 'cyber-panel-red border-cyber-red/50' : 'cyber-panel border-cyber-cyan/50'
-        } shadow-2xl text-slate-100 overflow-hidden`}
+        } shadow-2xl text-slate-100 overflow-hidden focus:outline-none`}
       >
         {/* Top Hazard Warning Ribbon */}
         {isDestructive && (
@@ -41,7 +50,9 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
 
         {/* Close Button */}
         <button
+          type="button"
           onClick={onCancel}
+          aria-label="Cancel and close dialog"
           className="absolute top-4 right-4 text-slate-400 hover:text-white transition-colors"
         >
           <X className="w-5 h-5" />
@@ -60,7 +71,10 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
           </div>
 
           <div>
-            <h3 className="text-lg font-bold font-cyber tracking-wide text-transparent bg-clip-text bg-gradient-to-r from-white to-slate-300">
+            <h3
+              id="confirm-title"
+              className="text-lg font-bold font-cyber tracking-wide text-transparent bg-clip-text bg-gradient-to-r from-white to-slate-300"
+            >
               {title}
             </h3>
             <div className="text-[11px] font-mono text-cyber-red tracking-wider uppercase">
@@ -88,13 +102,16 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
         {/* Action Buttons */}
         <div className="flex items-center justify-end space-x-3 pt-2 border-t border-slate-800">
           <button
+            type="button"
+            data-autofocus
             onClick={onCancel}
-            className="px-4 py-2 rounded text-xs font-mono font-bold text-slate-300 hover:text-white hover:bg-slate-800/80 transition-all border border-slate-700"
+            className="px-4 py-2 rounded text-xs font-mono font-bold text-slate-300 hover:text-white hover:bg-slate-800/80 transition-all border border-slate-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyber-cyan"
           >
             ABORT / CANCEL
           </button>
 
           <button
+            type="button"
             onClick={onConfirm}
             className={`cyber-button px-5 py-2 text-xs font-mono font-bold uppercase tracking-wider flex items-center space-x-2 transition-all ${
               isDestructive

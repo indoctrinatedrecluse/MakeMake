@@ -12,6 +12,14 @@
 
 !macro NSIS_HOOK_POSTINSTALL
   DetailPrint "MakeMake // Moai Monolith suite installed successfully."
+
+  ; Register MakeMake as a magnet: handler when no other handler is configured yet.
+  ReadRegStr $0 HKCU "Software\Classes\magnet\shell\open\command" ""
+  StrCmp $0 "" 0 MakeMake_magnet_keep
+    WriteRegStr HKCU "Software\Classes\magnet" "" "URL:MakeMake Magnet Protocol"
+    WriteRegStr HKCU "Software\Classes\magnet" "URL Protocol" ""
+    WriteRegStr HKCU "Software\Classes\magnet\shell\open\command" "" '"$INSTDIR\makemake.exe" "%1"'
+  MakeMake_magnet_keep:
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
@@ -31,6 +39,13 @@
 
   DeleteRegKey HKCU "Software\org.makemake.app"
   DeleteRegKey HKCU "Software\MakeMake"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "MakeMake"
+
+  ; Drop the magnet: handler only if it still points at this installation.
+  ReadRegStr $0 HKCU "Software\Classes\magnet\shell\open\command" ""
+  StrCmp $0 '"$INSTDIR\makemake.exe" "%1"' 0 MakeMake_magnet_uninstall_done
+    DeleteRegKey HKCU "Software\Classes\magnet"
+  MakeMake_magnet_uninstall_done:
 
   DetailPrint "MakeMake // Clean uninstallation complete. Swarm eradicated."
 !macroend

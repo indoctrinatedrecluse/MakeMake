@@ -129,6 +129,23 @@ export interface TorrentItem {
   primaryPath?: string;
   /** A tracker scrape for this torrent is running right now. */
   swarmRefreshing?: boolean;
+  /** User-assigned category (empty = uncategorised). */
+  category?: string;
+  /** Free-form tags. */
+  tags?: string[];
+  /** Sequential piece prefetch / streaming order is enabled. */
+  sequential?: boolean;
+  /** Parked by the max-concurrent-downloads queue (auto-resumes). */
+  queueDeferred?: boolean;
+  /** Upload / download ratio (0 when nothing downloaded yet). */
+  ratio?: number;
+  /** Seconds spent seeding since completion. */
+  seedTimeSeconds?: number;
+  /** Seeding stopped automatically by a ratio/time limit. */
+  seedLimitReached?: boolean;
+  /** Per-torrent speed caps in bytes/sec (0 = inherit global). */
+  downloadLimit?: number;
+  uploadLimit?: number;
 }
 
 /** Full payload manifest of one torrent, fetched on demand (see `get_torrent_files`). */
@@ -167,9 +184,32 @@ export interface ClientSettings {
   seedAfterComplete: boolean;
   listenPort: number;
   enableSoundFx: boolean;
+  bgVideoEnabled: boolean;
   theme: 'cyber-obsidian' | 'neon-caldera' | 'solar-birdman';
   /** Re-arm the swarms that were running when the app was last closed. */
   resumeOnLaunch: boolean;
+  /** Maximum simultaneous downloading torrents (0 = unlimited). */
+  maxConcurrentDownloads: number;
+  /** Stop seeding at this upload/download ratio (0 = off). */
+  seedRatioLimit: number;
+  /** Stop seeding after this many minutes (0 = off). */
+  seedTimeLimitMinutes: number;
+  /** DHT participation (applied on next launch). */
+  dhtEnabled: boolean;
+  /** Tracker communication (applied on next launch). */
+  trackersEnabled: boolean;
+  /** Optional SOCKS5 proxy URL (applied on next launch). */
+  proxyUrl: string;
+  /** Per-torrent peer cap (0 = engine default, next launch). */
+  peerLimit: number;
+  /** Download new torrents sequentially by default. */
+  sequentialDownload: boolean;
+  /** Closing the window hides to the system tray instead of exiting. */
+  minimizeToTray: boolean;
+  /** Native notification when a download completes. */
+  notifyOnComplete: boolean;
+  /** Start MakeMake when signing in (Windows Run key). */
+  autostartEnabled: boolean;
 }
 
 export interface TorrentSnapshot {
@@ -224,6 +264,10 @@ export interface SystemStats {
   pausedTorrents: number;
   completedTorrents: number;
   totalDownloadedAllTime: number;
+  /** Total bytes uploaded. */
+  totalUploadedAllTime?: number;
+  /** Global upload / download ratio. */
+  globalRatio?: number;
   /** Torrents the engine restored from its session database on this launch. */
   restoredTorrents: number;
   /** Of those, the ones re-armed automatically. */

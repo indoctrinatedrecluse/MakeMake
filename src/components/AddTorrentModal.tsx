@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useModalA11y } from '../hooks/useModalA11y';
 import {
   Download,
   FolderOpen,
@@ -41,7 +42,7 @@ interface AddTorrentModalProps {
   alwaysAskDownloadDir?: boolean;
   /** Free bytes on the download volume (0/undefined = unknown). */
   diskFreeBytes?: number;
-  initialMagnetOrFile?: { type: 'magnet' | 'file'; data: string; name?: string } | null;
+  initialMagnetOrFile?: { type: 'magnet' | 'file' | 'path'; data: string; name?: string } | null;
   onClose: () => void;
   onAddConfirm: (
     preview: TorrentMetadataPreview,
@@ -71,6 +72,14 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
   const [dirError, setDirError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  // Every metadata request gets a ticket; a slower earlier answer (including a
+  // post-abort directory picker) is dropped instead of overwriting the current preview.
+  const previewSeqRef = useRef(0);
+  const isOpenRef = useRef(isOpen);
+  isOpenRef.current = isOpen;
+
+  useModalA11y(isOpen, panelRef, onClose);
 
   // Tick the elapsed clock only while the swarm is being interrogated.
   useEffect(() => {
@@ -98,11 +107,12 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
    * `.torrent` files prompt as soon as they parse; magnets prompt after the swarm
    * returns the metadata.
    */
-  const askForDestination = async () => {
+  const askForDestination = async (requestSeq: number) => {
     const fallback = defaultDownloadDir.trim();
     const mustAsk = alwaysAskDownloadDir || !fallback;
 
     if (!mustAsk) {
+      if (requestSeq !== previewSeqRef.current) return;
       setDownloadDir(fallback);
       setDirError(null);
       return;
@@ -112,6 +122,7 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
       'Where should MakeMake store this payload?',
       fallback || undefined,
     );
+    if (requestSeq !== previewSeqRef.current) return;
 
     if (picked) {
       setDownloadDir(picked);
@@ -137,33 +148,61 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
       setPreviewError('A magnet link must start with "magnet:?"');
       return;
     }
+    if (!isOpenRef.current) return;
+    const requestSeq = ++previewSeqRef.current;
     setPreviewError(null);
     setIsLoadingMetadata(true);
     try {
       // Resolves the torrent metadata from the swarm (DHT + trackers).
       const res = await TauriBridge.parseMagnetLink(uri);
+      if (requestSeq !== previewSeqRef.current) return;
       setPreview(res);
-      await askForDestination();
+      await askForDestination(requestSeq);
     } catch (err) {
+      if (requestSeq !== previewSeqRef.current) return;
       console.error('Failed to parse magnet link', err);
       setPreviewError(err instanceof Error ? err.message : String(err));
     } finally {
-      setIsLoadingMetadata(false);
+      if (requestSeq === previewSeqRef.current) setIsLoadingMetadata(false);
     }
   };
 
   const loadTorrentFile = async (name: string, base64Content: string) => {
+    if (!isOpenRef.current) return;
+    const requestSeq = ++previewSeqRef.current;
     setPreviewError(null);
     setIsLoadingMetadata(true);
     try {
       const res = await TauriBridge.parseTorrentFile(name, base64Content);
+      if (requestSeq !== previewSeqRef.current) return;
       setPreview(res);
-      await askForDestination();
+      await askForDestination(requestSeq);
     } catch (err) {
+      if (requestSeq !== previewSeqRef.current) return;
       console.error('Failed to parse torrent file', err);
       setPreviewError(err instanceof Error ? err.message : String(err));
     } finally {
-      setIsLoadingMetadata(false);
+      if (requestSeq === previewSeqRef.current) setIsLoadingMetadata(false);
+    }
+  };
+
+  /** `.torrent` file handed over by the OS (file association / second instance). */
+  const loadTorrentPath = async (filePath: string) => {
+    if (!isOpenRef.current) return;
+    const requestSeq = ++previewSeqRef.current;
+    setPreviewError(null);
+    setIsLoadingMetadata(true);
+    try {
+      const res = await TauriBridge.parseTorrentFilePath(filePath);
+      if (requestSeq !== previewSeqRef.current) return;
+      setPreview(res);
+      await askForDestination(requestSeq);
+    } catch (err) {
+      if (requestSeq !== previewSeqRef.current) return;
+      console.error('Failed to open torrent file path', err);
+      setPreviewError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (requestSeq === previewSeqRef.current) setIsLoadingMetadata(false);
     }
   };
 
@@ -185,6 +224,8 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
   };
 
   useEffect(() => {
+    // Opening or closing invalidates whatever request was in flight.
+    previewSeqRef.current += 1;
     if (!isOpen) {
       setPreview(null);
       setPreviewError(null);
@@ -193,27 +234,49 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
       setIsLoadingMetadata(false);
       setDownloadDir(defaultDownloadDir);
       setExisting(null);
+      setExistingDir(null);
       setIsInspecting(false);
       setAddMode('resume');
       return;
     }
 
     setDownloadDir(defaultDownloadDir);
+    setDirError(null);
     if (initialMagnetOrFile?.type === 'magnet') {
       setInputMagnet(initialMagnetOrFile.data);
       void resolveMagnet(initialMagnetOrFile.data);
     } else if (initialMagnetOrFile?.type === 'file') {
       void loadTorrentFile(initialMagnetOrFile.name || 'archive.torrent', initialMagnetOrFile.data);
+    } else if (initialMagnetOrFile?.type === 'path') {
+      void loadTorrentPath(initialMagnetOrFile.data);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, initialMagnetOrFile]);
+
+  // A destructive "start over" choice belongs to the folder it was made for.
+  useEffect(() => {
+    setAddMode('resume');
+  }, [downloadDir, isOpen]);
+
+  // When metadata arrives the destination field becomes the primary control; hand it focus.
+  useEffect(() => {
+    if (!isOpen || !preview) return;
+    const frame = window.requestAnimationFrame(() => {
+      panelRef.current
+        ?.querySelector<HTMLElement>('[data-autofocus]')
+        ?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(frame);
+    // Only a newly resolved torrent moves focus; toggling files must not.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, preview?.infoHash]);
 
   const handleBrowseDir = async () => {
     const selected = await TauriBridge.selectDirectory(
       'Choose Download Destination',
       downloadDir || defaultDownloadDir || undefined,
     );
-    if (selected) {
+    if (selected && isOpenRef.current) {
       setDownloadDir(selected);
       setDirError(null);
     }
@@ -237,6 +300,18 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
       files: preview.files.map((f) => (f.padding ? f : { ...f, selected: select })),
     });
   };
+
+  // Only the selection and destination matter to the pre-flight; toggling a file changes the
+  // signature, anything else about the preview does not re-trigger a filesystem scan.
+  const selectionSignature = useMemo(
+    () =>
+      preview
+        ? `${preview.infoHash}:${preview.files
+            .map((f) => (f.padding ? 'p' : f.selected ? '1' : '0'))
+            .join('')}`
+        : '',
+    [preview],
+  );
 
   /**
    * Pre-flight of the destination.
@@ -264,8 +339,21 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
 
     let cancelled = false;
     setIsInspecting(true);
+    // The pre-flight only reads the raw torrent bytes plus which files are selected; the
+    // display strings of a 20 000-file manifest do not need to cross IPC for it.
+    const inspectionPreview: TorrentMetadataPreview = {
+      ...preview,
+      files: preview.files.map((file) => ({
+        index: file.index,
+        name: '',
+        path: '',
+        length: file.length,
+        selected: file.selected,
+        padding: file.padding,
+      })),
+    };
     const timer = window.setTimeout(() => {
-      TauriBridge.inspectDestination(preview, dir)
+      TauriBridge.inspectDestination(inspectionPreview, dir)
         .then((report) => {
           if (cancelled) return;
           setExisting(report);
@@ -289,7 +377,8 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [isOpen, preview, downloadDir]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, selectionSignature, downloadDir, preview?.rawBencodeBase64]);
 
   if (!isOpen) return null;
 
@@ -311,7 +400,14 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-fadeIn">
-      <div className="relative w-full max-w-2xl cyber-panel border border-cyber-cyan/40 rounded-lg text-slate-100 shadow-2xl flex flex-col max-h-[90vh] overflow-hidden">
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="add-torrent-title"
+        tabIndex={-1}
+        className="relative w-full max-w-2xl cyber-panel border border-cyber-cyan/40 rounded-lg text-slate-100 shadow-2xl flex flex-col max-h-[90vh] overflow-hidden focus:outline-none"
+      >
         {/* Top Header with ambient short-form Moai canvas */}
         <div className="relative px-6 pt-5 pb-4 border-b border-slate-800 overflow-hidden">
           <video
@@ -331,7 +427,10 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
                 <Download className="w-5 h-5" />
               </div>
               <div>
-                <h2 className="text-lg font-bold font-cyber tracking-wider text-transparent bg-clip-text bg-gradient-to-r from-cyber-cyan to-white">
+                <h2
+                  id="add-torrent-title"
+                  className="text-lg font-bold font-cyber tracking-wider text-transparent bg-clip-text bg-gradient-to-r from-cyber-cyan to-white"
+                >
                   INGEST SACRED SWARM PAYLOAD
                 </h2>
                 <div className="text-[11px] font-mono text-slate-400 flex items-center gap-1.5">
@@ -342,9 +441,11 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
             </div>
 
             <button
+              type="button"
               onClick={onClose}
               className="text-slate-400 hover:text-white p-1 rounded hover:bg-slate-800 transition-colors"
               title="Abort"
+              aria-label="Close add torrent dialog"
             >
               <X className="w-5 h-5" />
             </button>
@@ -363,6 +464,7 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
               <div className="flex space-x-2">
                 <input
                   type="text"
+                  data-autofocus
                   value={inputMagnet}
                   onChange={(e) => setInputMagnet(e.target.value)}
                   onKeyDown={(e) => {
@@ -392,6 +494,15 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
 
             {/* Drag & drop / file picker */}
             <div
+              role="button"
+              tabIndex={0}
+              aria-label="Choose a .torrent file"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  fileInputRef.current?.click();
+                }
+              }}
               onDragOver={(e) => {
                 e.preventDefault();
                 setIsDragging(true);
@@ -411,7 +522,7 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
                 readFile(file);
               }}
               onClick={() => fileInputRef.current?.click()}
-              className={`cursor-pointer rounded-lg border-2 border-dashed px-6 py-8 flex flex-col items-center justify-center space-y-2 transition-colors ${
+              className={`cursor-pointer rounded-lg border-2 border-dashed px-6 py-8 flex flex-col items-center justify-center space-y-2 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-cyber-cyan ${
                 isDragging
                   ? 'border-cyber-cyan bg-cyber-cyan/10'
                   : 'border-slate-700 hover:border-cyber-cyan/60 hover:bg-obsidian-900/60'
@@ -528,6 +639,7 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
               <div className="flex space-x-2">
                 <input
                   type="text"
+                  data-autofocus
                   value={downloadDir}
                   onChange={(e) => {
                     setDownloadDir(e.target.value);
@@ -705,17 +817,35 @@ export const AddTorrentModal: React.FC<AddTorrentModalProps> = ({
                   </div>
                 </div>
 
-                <div className="max-h-48 overflow-y-auto rounded bg-obsidian-950/80 border border-slate-800 divide-y divide-slate-800/60">
+                <div
+                  aria-label="Payload files"
+                  role="group"
+                  className="max-h-48 overflow-y-auto rounded bg-obsidian-950/80 border border-slate-800 divide-y divide-slate-800/60"
+                >
                   {preview.files.map((file: TorrentFileItem) => (
                     <div
                       key={file.index}
+                      role={file.padding ? undefined : 'checkbox'}
+                      aria-checked={file.padding ? undefined : file.selected}
+                      aria-disabled={file.padding ? true : undefined}
+                      tabIndex={file.padding ? -1 : 0}
                       onClick={file.padding ? undefined : () => handleToggleFile(file.index)}
+                      onKeyDown={
+                        file.padding
+                          ? undefined
+                          : (e) => {
+                              if (e.key === ' ' || e.key === 'Enter') {
+                                e.preventDefault();
+                                handleToggleFile(file.index);
+                              }
+                            }
+                      }
                       title={
                         file.padding
                           ? 'BEP-47 padding file — alignment filler, never written to disk'
                           : undefined
                       }
-                      className={`px-3 py-2 flex items-center justify-between text-xs font-mono transition-colors ${
+                      className={`px-3 py-2 flex items-center justify-between text-xs font-mono transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-cyber-cyan ${
                         file.padding
                           ? 'opacity-45 cursor-default'
                           : 'hover:bg-slate-800/40 cursor-pointer'

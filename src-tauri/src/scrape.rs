@@ -71,9 +71,21 @@ pub async fn scrape(info_hash: &str, trackers: &[String]) -> SwarmCounts {
     for tracker in trackers.iter().take(MAX_TRACKERS) {
         let tracker = tracker.trim();
         if let Some(url) = http_scrape_url(tracker, &hash) {
-            answers.spawn(async move { scrape_http(&url, &hash).await });
+            answers.spawn(async move {
+                // One hard deadline per tracker: DNS, connect, redirects and body read all
+                // share the same budget, so a stalled tracker cannot pin a task forever.
+                tokio::time::timeout(TRACKER_TIMEOUT, scrape_http(&url, &hash))
+                    .await
+                    .ok()
+                    .flatten()
+            });
         } else if let Some(target) = udp_target(tracker) {
-            answers.spawn(async move { scrape_udp(&target, &hash).await });
+            answers.spawn(async move {
+                tokio::time::timeout(TRACKER_TIMEOUT, scrape_udp(&target, &hash))
+                    .await
+                    .ok()
+                    .flatten()
+            });
         }
     }
 
@@ -111,19 +123,36 @@ fn http_client() -> Option<&'static reqwest::Client> {
 
 async fn scrape_http(url: &str, hash: &[u8; 20]) -> Option<(u64, u64)> {
     let client = http_client()?;
-    let response = tokio::time::timeout(TRACKER_TIMEOUT, client.get(url).send())
-        .await
-        .ok()?
-        .ok()?;
+    let mut response = client.get(url).send().await.ok()?;
     if !response.status().is_success() {
         return None;
     }
-    let body = tokio::time::timeout(TRACKER_TIMEOUT, response.bytes())
-        .await
-        .ok()?
-        .ok()?;
-    if body.len() > MAX_HTTP_BODY {
+    // Refuse an oversized declared body before reading a single byte of it.
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_HTTP_BODY as u64)
+    {
         return None;
+    }
+
+    // Stream the body with a hard cap instead of trusting the tracker's Content-Length (or
+    // its absence): a malicious or broken tracker must not be able to make us allocate an
+    // unbounded buffer before the size check runs.
+    let deadline = tokio::time::Instant::now() + TRACKER_TIMEOUT;
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let chunk = response.chunk().await.ok()?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if body.len().saturating_add(chunk.len()) > MAX_HTTP_BODY {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
     }
     parse_http_scrape(&body, hash)
 }
@@ -200,7 +229,13 @@ fn udp_target(tracker: &str) -> Option<String> {
 }
 
 async fn scrape_udp(target: &str, hash: &[u8; 20]) -> Option<(u64, u64)> {
-    let peer = tokio::net::lookup_host(target).await.ok()?.next()?;
+    // DNS resolution can hang far longer than any socket deadline; bound it explicitly so a
+    // dead resolver never leaves the scrape task (and its JoinSet entry) dangling.
+    let mut peers = tokio::time::timeout(TRACKER_TIMEOUT, tokio::net::lookup_host(target))
+        .await
+        .ok()?
+        .ok()?;
+    let peer = peers.next()?;
     let bind = if peer.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -325,8 +360,19 @@ impl<'a> Ben<'a> {
     }
 }
 
+/// Deepest nesting a scrape response can legitimately need (the response is
+/// `dict → files → hash → dict`); anything deeper is rejected before it can exhaust the stack.
+const MAX_BENCODE_DEPTH: usize = 16;
+
 /// Parse one bencode value, returning it and how many bytes it used.
 fn parse_bencode(input: &[u8]) -> Option<(Ben<'_>, usize)> {
+    parse_bencode_at(input, 0)
+}
+
+fn parse_bencode_at(input: &[u8], depth: usize) -> Option<(Ben<'_>, usize)> {
+    if depth > MAX_BENCODE_DEPTH {
+        return None;
+    }
     match *input.first()? {
         b'i' => {
             let end = input.iter().position(|&byte| byte == b'e')?;
@@ -337,7 +383,7 @@ fn parse_bencode(input: &[u8]) -> Option<(Ben<'_>, usize)> {
             let mut items = Vec::new();
             let mut offset = 1usize;
             while *input.get(offset)? != b'e' {
-                let (value, used) = parse_bencode(input.get(offset..)?)?;
+                let (value, used) = parse_bencode_at(input.get(offset..)?, depth + 1)?;
                 items.push(value);
                 offset += used;
             }
@@ -347,9 +393,9 @@ fn parse_bencode(input: &[u8]) -> Option<(Ben<'_>, usize)> {
             let mut entries = Vec::new();
             let mut offset = 1usize;
             while *input.get(offset)? != b'e' {
-                let (key, used) = parse_bencode(input.get(offset..)?)?;
+                let (key, used) = parse_bencode_at(input.get(offset..)?, depth + 1)?;
                 offset += used;
-                let (value, used) = parse_bencode(input.get(offset..)?)?;
+                let (value, used) = parse_bencode_at(input.get(offset..)?, depth + 1)?;
                 offset += used;
                 match key {
                     Ben::Bytes(key) => entries.push((key, value)),
@@ -488,6 +534,14 @@ mod tests {
             Some(Ben::List(items)) => assert_eq!(items.len(), 2),
             other => panic!("expected a list, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn bencode_parser_rejects_pathological_nesting() {
+        let deep = vec![b'l'; MAX_BENCODE_DEPTH + 5];
+        let mut input = deep;
+        input.extend(std::iter::repeat_n(b'e', MAX_BENCODE_DEPTH + 5));
+        assert!(parse_bencode(&input).is_none());
     }
 
     #[test]

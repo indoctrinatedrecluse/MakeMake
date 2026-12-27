@@ -19,6 +19,10 @@ import {
   Link2,
   ClipboardList,
   RefreshCw,
+  ListOrdered,
+  PlayCircle,
+  SlidersHorizontal,
+  Radio,
 } from 'lucide-react';
 import { TorrentItem } from '../types/torrent';
 import { WorkBand, deriveHiddenWork } from './gizmos/WorkBand';
@@ -44,6 +48,10 @@ interface ContextMenuProps {
   onEditFiles: (torrent: TorrentItem) => void;
   onRemovePrompt: (torrent: TorrentItem) => void;
   onDeleteFilesPrompt: (torrent: TorrentItem) => void;
+  onEditMeta: (torrent: TorrentItem) => void;
+  onSetSequential: (torrent: TorrentItem, enabled: boolean) => void;
+  onReannounce: (torrent: TorrentItem) => void;
+  onOpenStream: (torrent: TorrentItem) => void;
 }
 
 const MENU_WIDTH = 264;
@@ -80,6 +88,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onEditFiles,
   onRemovePrompt,
   onDeleteFilesPrompt,
+  onEditMeta,
+  onSetSequential,
+  onReannounce,
+  onOpenStream,
 }) => {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [submenu, setSubmenu] = useState<'priority' | 'copy' | null>(null);
@@ -271,6 +283,19 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         <span>Refresh Swarm Data</span>
       </button>
 
+      <button
+        className={itemClass}
+        disabled={isDeleting}
+        onClick={() => {
+          onReannounce(torrent);
+          onClose();
+        }}
+        title="Rebuild the live swarm and force an announce to every tracker right now"
+      >
+        <Radio className="w-3.5 h-3.5 text-cyber-teal" />
+        <span>Force Re-Announce to Trackers</span>
+      </button>
+
       {isDeleting ? (
         <div className="px-3 py-1.5 text-[10px] text-cyber-red">
           Payload is being erased from disk — this entry disappears when it is done.
@@ -401,6 +426,46 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       >
         <ListChecks className="w-3.5 h-3.5 text-cyber-cyan" />
         <span>Select Payload Files…</span>
+      </button>
+
+      <button
+        className={itemClass}
+        onClick={() => {
+          onOpenStream(torrent);
+          onClose();
+        }}
+        title="Open the payload manifest to stream a media file while it downloads"
+      >
+        <PlayCircle className="w-3.5 h-3.5 text-cyber-green" />
+        <span>Stream Payload File…</span>
+      </button>
+
+      <button
+        className={itemClass}
+        disabled={isDeleting}
+        onClick={() => {
+          onSetSequential(torrent, !(torrent.sequential ?? false));
+          onClose();
+        }}
+        title="Download pieces in file order and prefetch for immediate playback"
+      >
+        <ListOrdered className="w-3.5 h-3.5 text-cyber-cyan" />
+        <span className="flex-1">
+          {torrent.sequential ? 'Disable Sequential Order' : 'Enable Sequential Order'}
+        </span>
+        {torrent.sequential && <Check className="w-3.5 h-3.5 text-cyber-cyan" />}
+      </button>
+
+      <button
+        className={itemClass}
+        onClick={() => {
+          onEditMeta(torrent);
+          onClose();
+        }}
+        title="Edit category, tags, per-torrent speed caps, sequential mode and trackers"
+      >
+        <SlidersHorizontal className="w-3.5 h-3.5 text-cyber-gold" />
+        <span>Edit Parameters (Tags / Limits / Trackers)…</span>
       </button>
 
       <button
